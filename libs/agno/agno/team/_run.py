@@ -5433,7 +5433,7 @@ def _build_continue_run_messages(
         run_messages.messages.append(system_message)
 
     if add_history_to_context and session is not None and not input_has_history:
-        from agno.utils.message import copy_history_message, filter_tool_calls
+        from agno.utils.message import copy_history_message, filter_tool_calls, strip_reasoning
 
         history, stored_record, replay_ids = _compaction.history_for_run(team, session, run_response)
 
@@ -5441,6 +5441,8 @@ def _build_continue_run_messages(
             history_copy = [copy_history_message(msg) for msg in history]
             if team.max_tool_calls_from_history is not None:
                 filter_tool_calls(history_copy, team.max_tool_calls_from_history)
+            if team.strip_reasoning_from_history:
+                strip_reasoning(history_copy)
             # Replay the stored fold, as a fresh run does. No new fold is planned here.
             history_copy = _compaction.replayed_history(team, history_copy, stored_record, replay_ids, input)
             log_debug(f"Adding {len(history_copy)} messages from history")

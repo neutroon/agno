@@ -49,7 +49,13 @@ from agno.utils.log import (
     log_debug,
     log_warning,
 )
-from agno.utils.message import copy_history_message, filter_tool_calls, get_text_from_message, render_instructions
+from agno.utils.message import (
+    copy_history_message,
+    filter_tool_calls,
+    get_text_from_message,
+    render_instructions,
+    strip_reasoning,
+)
 from agno.utils.team import (
     get_member_id,
 )
@@ -1120,6 +1126,9 @@ def _get_run_messages(
             if team.max_tool_calls_from_history is not None:
                 filter_tool_calls(history_copy, team.max_tool_calls_from_history)
 
+            if team.strip_reasoning_from_history:
+                strip_reasoning(history_copy)
+
             # Replace the older part of the leader's history with a summary once it has grown
             # past the configured threshold. Without compaction the history comes back as it is.
             history_copy = _compaction.apply_compaction(
@@ -1280,6 +1289,9 @@ async def _aget_run_messages(
             # Filter tool calls from history messages
             if team.max_tool_calls_from_history is not None:
                 filter_tool_calls(history_copy, team.max_tool_calls_from_history)
+
+            if team.strip_reasoning_from_history:
+                strip_reasoning(history_copy)
 
             # Replace the older part of the leader's history with a summary once it has grown
             # past the configured threshold. Without compaction the history comes back as it is.
