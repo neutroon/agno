@@ -47,7 +47,7 @@ from agno.utils.agent import (
 )
 from agno.utils.common import is_typed_dict
 from agno.utils.knowledge import get_run_response_kwarg, get_user_id_kwarg
-from agno.utils.log import log_debug, log_info, log_warning
+from agno.utils.log import log_debug, log_warning
 from agno.utils.message import (
     copy_history_message,
     filter_tool_calls,
