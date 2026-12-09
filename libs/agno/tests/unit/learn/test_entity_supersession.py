@@ -322,3 +322,120 @@ async def test_async_supersession_retires_contradicted_fact(db: RecordingLearnin
     entity = await store.aget(entity_id="radar", entity_type="project")
     assert entity is not None
     assert [f["content"] for f in entity.live_facts()] == ["radar shipped"]
+
+
+class MeteredJudgeModel(SupersessionJudgeModel):
+    """The judge with token usage on every response, as a real provider reports it."""
+
+    def __deepcopy__(self, memo: dict) -> "MeteredJudgeModel":
+        return type(self)(
+            verdict=self.verdict, provider_calls=self.provider_calls, verdict_by_content=self.verdict_by_content
+        )
+
+    def _response_for_call(self, messages: Any) -> ModelResponse:
+        from agno.metrics import MessageMetrics
+
+        response = super()._response_for_call(messages)
+        response.response_usage = MessageMetrics(input_tokens=100, output_tokens=7, total_tokens=107)
+        return response
+
+
+def _learning_entries(run_metrics: Any) -> List[Any]:
+    from agno.metrics import ModelType
+
+    return (run_metrics.details or {}).get(ModelType.LEARNING_MODEL.value) or []
+
+
+def test_judge_call_is_added_to_run_metrics(db: RecordingLearningDb) -> None:
+    from agno.metrics import RunMetrics
+
+    model = MeteredJudgeModel(verdict=[], verdict_by_content=("radar is blocked", 0.95))
+    store = _store_with_judge(db, model)
+    run_metrics = RunMetrics()
+
+    store.remember_about(
+        entity="radar", entity_type="project", facts=["radar is blocked on review"], run_metrics=run_metrics
+    )
+    assert _learning_entries(run_metrics) == []  # a new entity runs no judge
+
+    store.remember_about(entity="radar", entity_type="project", facts=["radar shipped"], run_metrics=run_metrics)
+
+    # One judge loop: the mark_superseded call and the closing answer, both counted
+    assert len(model.provider_calls) == 2
+    entries = _learning_entries(run_metrics)
+    assert len(entries) == 1
+    assert entries[0].id == "supersession-judge-test"
+    assert entries[0].input_tokens == 200
+    assert entries[0].output_tokens == 14
+    assert run_metrics.input_tokens == 200
+    assert run_metrics.output_tokens == 14
+
+
+async def test_async_judge_call_is_added_to_run_metrics(db: RecordingLearningDb) -> None:
+    from agno.metrics import RunMetrics
+
+    model = MeteredJudgeModel(verdict=[], verdict_by_content=("radar is blocked", 0.95))
+    store = _store_with_judge(db, model)
+    run_metrics = RunMetrics()
+
+    await store.aremember_about(
+        entity="radar", entity_type="project", facts=["radar is blocked on review"], run_metrics=run_metrics
+    )
+    await store.aremember_about(entity="radar", entity_type="project", facts=["radar shipped"], run_metrics=run_metrics)
+
+    entries = _learning_entries(run_metrics)
+    assert len(entries) == 1
+    assert entries[0].input_tokens == 200
+    assert run_metrics.output_tokens == 14
+
+
+def test_agent_tool_judge_call_reaches_the_run_metrics_the_machine_hands_out(db: RecordingLearningDb) -> None:
+    from agno.learn import LearningMachine
+    from agno.metrics import RunMetrics
+
+    model = MeteredJudgeModel(verdict=[], verdict_by_content=("radar is blocked", 0.95))
+    machine = LearningMachine(
+        model=model,  # type: ignore[arg-type]
+        entity_memory=EntityMemoryConfig(db=db, model=model, namespace="business:5"),  # type: ignore[arg-type]
+    )
+    run_metrics = RunMetrics()
+    tools = {f.__name__: f for f in machine.get_tools(user_id="5:1", team_id="t", run_metrics=run_metrics)}
+
+    tools["remember_about"](entity="radar", entity_type="project", facts=["radar is blocked on review"])
+    tools["remember_about"](entity="radar", entity_type="project", facts=["radar shipped"])
+
+    assert len(_learning_entries(run_metrics)) == 1
+    assert run_metrics.input_tokens == 200
+
+
+async def test_async_agent_tool_judge_call_reaches_the_run_metrics(db: RecordingLearningDb) -> None:
+    from agno.learn import LearningMachine
+    from agno.metrics import RunMetrics
+
+    model = MeteredJudgeModel(verdict=[], verdict_by_content=("radar is blocked", 0.95))
+    machine = LearningMachine(
+        model=model,  # type: ignore[arg-type]
+        entity_memory=EntityMemoryConfig(db=db, model=model, namespace="business:5"),  # type: ignore[arg-type]
+    )
+    run_metrics = RunMetrics()
+    tools = {f.__name__: f for f in await machine.aget_tools(user_id="5:1", team_id="t", run_metrics=run_metrics)}
+
+    await tools["remember_about"](entity="radar", entity_type="project", facts=["radar is blocked on review"])
+    await tools["remember_about"](entity="radar", entity_type="project", facts=["radar shipped"])
+
+    assert len(_learning_entries(run_metrics)) == 1
+    assert run_metrics.input_tokens == 200
+
+
+def test_judge_failure_still_counts_nothing_and_keeps_the_write(db: RecordingLearningDb) -> None:
+    from agno.metrics import RunMetrics
+
+    store = _store_with_judge(db, RaisingModel())
+    run_metrics = RunMetrics()
+    store.remember_about(entity="radar", entity_type="project", facts=["first fact"], run_metrics=run_metrics)
+    message = store.remember_about(
+        entity="radar", entity_type="project", facts=["second fact"], run_metrics=run_metrics
+    )
+
+    assert "Recorded 1 fact(s)" in message
+    assert _learning_entries(run_metrics) == []

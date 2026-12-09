@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from os import getenv
 from textwrap import dedent
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from weakref import WeakKeyDictionary
 
 from agno.learn.config import EntityMemoryConfig, LearningMode
@@ -58,6 +58,9 @@ try:
     from agno.db.base import AsyncBaseDb, BaseDb
 except ImportError:
     pass
+
+if TYPE_CHECKING:
+    from agno.metrics import RunMetrics
 
 
 def _utc_now_iso() -> str:
@@ -828,6 +831,7 @@ class EntityMemoryStore(LearningStore):
         agent_id: Optional[str] = None,
         team_id: Optional[str] = None,
         namespace: Optional[str] = None,
+        run_metrics: Optional["RunMetrics"] = None,
         **kwargs,
     ) -> List[Callable]:
         """Get the four agent tools (sync variants).
@@ -837,6 +841,7 @@ class EntityMemoryStore(LearningStore):
             agent_id: Agent context (stored for audit).
             team_id: Team context (stored for audit).
             namespace: Default namespace for operations.
+            run_metrics: The run's metrics; the supersession judge's model calls are added to it.
             **kwargs: Additional context (ignored).
 
         Returns:
@@ -850,6 +855,7 @@ class EntityMemoryStore(LearningStore):
             agent_id=agent_id,
             team_id=team_id,
             namespace=namespace,
+            run_metrics=run_metrics,
         )
 
     async def aget_tools(
@@ -858,6 +864,7 @@ class EntityMemoryStore(LearningStore):
         agent_id: Optional[str] = None,
         team_id: Optional[str] = None,
         namespace: Optional[str] = None,
+        run_metrics: Optional["RunMetrics"] = None,
         **kwargs,
     ) -> List[Callable]:
         """Async version of get_tools: the same four tools as async callables."""
@@ -869,6 +876,7 @@ class EntityMemoryStore(LearningStore):
             agent_id=agent_id,
             team_id=team_id,
             namespace=namespace,
+            run_metrics=run_metrics,
         )
 
     @property
@@ -918,6 +926,7 @@ class EntityMemoryStore(LearningStore):
         agent_id: Optional[str] = None,
         team_id: Optional[str] = None,
         namespace: Optional[str] = None,
+        run_metrics: Optional["RunMetrics"] = None,
     ) -> List[Callable]:
         """Build the four agent tools, closing over the run's identity context.
 
@@ -948,6 +957,7 @@ class EntityMemoryStore(LearningStore):
                     agent_id=agent_id,
                     team_id=team_id,
                     namespace=effective_namespace,
+                    run_metrics=run_metrics,
                 )
 
             async def link_entities(entity: str, relation: str, related_entity: str) -> str:
@@ -999,6 +1009,7 @@ class EntityMemoryStore(LearningStore):
                     agent_id=agent_id,
                     team_id=team_id,
                     namespace=effective_namespace,
+                    run_metrics=run_metrics,
                 )
 
             def link_entities(entity: str, relation: str, related_entity: str) -> str:  # type: ignore[misc]
@@ -1056,8 +1067,13 @@ class EntityMemoryStore(LearningStore):
         agent_id: Optional[str] = None,
         team_id: Optional[str] = None,
         namespace: Optional[str] = None,
+        run_metrics: Optional["RunMetrics"] = None,
     ) -> str:
         """Upsert an entity by name: create it if new, merge into it if known.
+
+        Args:
+            run_metrics: The run's metrics. The supersession judge's model call, when one runs, is
+                added to it as a learning-model call, so its tokens are counted with the run's.
 
         Returns:
             A confirmation message describing what was recorded.
@@ -1095,7 +1111,7 @@ class EntityMemoryStore(LearningStore):
         )
 
         novel_facts, duplicate_count = self._novel_facts(existing=existing, facts=facts or [])
-        judgments = self._judge_superseded(existing=existing, new_facts=novel_facts)
+        judgments = self._judge_superseded(existing=existing, new_facts=novel_facts, run_metrics=run_metrics)
         # The judge is a blocking provider call in the middle of a
         # read-modify-write over the whole row. Nothing else runs on this
         # thread meanwhile, but the background capture thread shares the store,
@@ -1181,6 +1197,7 @@ class EntityMemoryStore(LearningStore):
         agent_id: Optional[str] = None,
         team_id: Optional[str] = None,
         namespace: Optional[str] = None,
+        run_metrics: Optional["RunMetrics"] = None,
     ) -> str:
         """Async version of remember_about."""
         if not self.db:
@@ -1215,7 +1232,7 @@ class EntityMemoryStore(LearningStore):
 
         novel_facts, duplicate_count = self._novel_facts(existing=existing, facts=facts or [])
         # The judge's provider call stays outside the lock: it only reads.
-        judgments = await self._ajudge_superseded(existing=existing, new_facts=novel_facts)
+        judgments = await self._ajudge_superseded(existing=existing, new_facts=novel_facts, run_metrics=run_metrics)
 
         async with self._write_lock():
             # Resolve again inside the lock. Everything above suspended - the
@@ -1325,7 +1342,12 @@ class EntityMemoryStore(LearningStore):
     # Fact supersession (one judge call in the write path)
     # =========================================================================
 
-    def _judge_superseded(self, existing: Optional[EntityMemory], new_facts: List[str]) -> List[Tuple[str, float]]:
+    def _judge_superseded(
+        self,
+        existing: Optional[EntityMemory],
+        new_facts: List[str],
+        run_metrics: Optional["RunMetrics"] = None,
+    ) -> List[Tuple[str, float]]:
         """One structured model call: which live facts do the new facts supersede?
 
         Skipped entirely when the entity is new, has no live facts, the write
@@ -1362,19 +1384,26 @@ class EntityMemoryStore(LearningStore):
             func = Function.from_callable(mark_superseded, strict=True)
             func.strict = True
 
+            messages = self._build_supersession_messages(existing=existing, live=live, new_facts=new_facts)
+            prompt_count = len(messages)
             model_copy = deepcopy(self.model)
-            model_copy.response(
-                messages=self._build_supersession_messages(existing=existing, live=live, new_facts=new_facts),
-                tools=[func],
-                tool_call_limit=1,
-            )
+            try:
+                model_copy.response(messages=messages, tools=[func], tool_call_limit=1)
+            finally:
+                # Count every model call the judge made, also when a later one failed
+                from agno.metrics import ModelType, accumulate_tool_loop_metrics
+
+                accumulate_tool_loop_metrics(messages[prompt_count:], model_copy, ModelType.LEARNING_MODEL, run_metrics)
             return captured
         except Exception as e:
             log_warning(f"EntityMemoryStore: supersession judgment failed, keeping all facts: {e}")
             return []
 
     async def _ajudge_superseded(
-        self, existing: Optional[EntityMemory], new_facts: List[str]
+        self,
+        existing: Optional[EntityMemory],
+        new_facts: List[str],
+        run_metrics: Optional["RunMetrics"] = None,
     ) -> List[Tuple[str, float]]:
         """Async version of _judge_superseded."""
         if existing is None or not new_facts or self.model is None:
@@ -1407,12 +1436,16 @@ class EntityMemoryStore(LearningStore):
             func = Function.from_callable(mark_superseded, strict=True)
             func.strict = True
 
+            messages = self._build_supersession_messages(existing=existing, live=live, new_facts=new_facts)
+            prompt_count = len(messages)
             model_copy = deepcopy(self.model)
-            await model_copy.aresponse(
-                messages=self._build_supersession_messages(existing=existing, live=live, new_facts=new_facts),
-                tools=[func],
-                tool_call_limit=1,
-            )
+            try:
+                await model_copy.aresponse(messages=messages, tools=[func], tool_call_limit=1)
+            finally:
+                # Count every model call the judge made, also when a later one failed
+                from agno.metrics import ModelType, accumulate_tool_loop_metrics
+
+                accumulate_tool_loop_metrics(messages[prompt_count:], model_copy, ModelType.LEARNING_MODEL, run_metrics)
             return captured
         except Exception as e:
             log_warning(f"EntityMemoryStore: supersession judgment failed, keeping all facts: {e}")
