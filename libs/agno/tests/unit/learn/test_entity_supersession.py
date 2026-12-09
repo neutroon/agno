@@ -439,3 +439,48 @@ def test_judge_failure_still_counts_nothing_and_keeps_the_write(db: RecordingLea
 
     assert "Recorded 1 fact(s)" in message
     assert _learning_entries(run_metrics) == []
+
+
+class FailsAfterFirstCallJudgeModel(MeteredJudgeModel):
+    """The judge's first call answers with usage; the closing call fails, as a timeout would."""
+
+    def __deepcopy__(self, memo: dict) -> "FailsAfterFirstCallJudgeModel":
+        return type(self)(
+            verdict=self.verdict, provider_calls=self.provider_calls, verdict_by_content=self.verdict_by_content
+        )
+
+    def _response_for_call(self, messages: Any) -> ModelResponse:
+        if self.provider_calls:
+            self.provider_calls.append({"call": len(self.provider_calls) + 1, "messages": messages})
+            raise RuntimeError("judge model timed out")
+        return super()._response_for_call(messages)
+
+
+def test_judge_calls_made_before_a_failure_are_still_counted(db: RecordingLearningDb) -> None:
+    from agno.metrics import RunMetrics
+
+    model = FailsAfterFirstCallJudgeModel(verdict=[], verdict_by_content=("radar is blocked", 0.95))
+    store = _store_with_judge(db, model)
+    run_metrics = RunMetrics()
+    store.remember_about(entity="radar", entity_type="project", facts=["radar is blocked on review"])
+    message = store.remember_about(
+        entity="radar", entity_type="project", facts=["radar shipped"], run_metrics=run_metrics
+    )
+
+    assert len(model.provider_calls) == 2
+    assert "Recorded 1 fact(s)" in message
+    assert run_metrics.input_tokens == 100
+    assert run_metrics.output_tokens == 7
+
+
+async def test_async_judge_calls_made_before_a_failure_are_still_counted(db: RecordingLearningDb) -> None:
+    from agno.metrics import RunMetrics
+
+    model = FailsAfterFirstCallJudgeModel(verdict=[], verdict_by_content=("radar is blocked", 0.95))
+    store = _store_with_judge(db, model)
+    run_metrics = RunMetrics()
+    await store.aremember_about(entity="radar", entity_type="project", facts=["radar is blocked on review"])
+    await store.aremember_about(entity="radar", entity_type="project", facts=["radar shipped"], run_metrics=run_metrics)
+
+    assert len(model.provider_calls) == 2
+    assert run_metrics.input_tokens == 100
