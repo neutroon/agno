@@ -189,6 +189,10 @@ def _db_clock_epoch() -> Any:
     return sa_cast(func.floor(func.extract("epoch", func.clock_timestamp())), BigInteger)
 
 
+class _MoveAborted(Exception):
+    """Raised inside move_learning's transaction to roll it back when ``modify`` aborts the move."""
+
+
 class PostgresDb(BaseDb):
     serializes_sessions: bool = True
 
@@ -7911,7 +7915,7 @@ class PostgresDb(BaseDb):
             entity_type: Filter by entity type ('person', 'company', etc.).
 
         Returns:
-            Dict with 'content' key containing the learning data, or None.
+            Dict with 'content' (the learning data) and 'learning_id' keys, or None.
         """
         try:
             table = self._get_table(table_type="learnings")
@@ -7943,7 +7947,8 @@ class PostgresDb(BaseDb):
                     return None
 
                 row = dict(result._mapping)
-                return {"content": row.get("content")}
+                # learning_id lets a caller write back to the row it read even when its id is not a computed key.
+                return {"content": row.get("content"), "learning_id": row.get("learning_id")}
 
         except Exception as e:
             log_debug(f"Error retrieving learning: {e}")
@@ -8056,6 +8061,182 @@ class PostgresDb(BaseDb):
 
         except Exception as e:
             log_error(f"Error updating learning: {e}")
+            raise e
+
+    def create_learning(
+        self,
+        id: str,
+        learning_type: str,
+        content: Dict[str, Any],
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Insert a learning record only if no row with this id exists (INSERT ... ON CONFLICT DO NOTHING).
+
+        Returns:
+            True if the row was created, False if a row with this id already exists.
+        """
+        try:
+            table = self._get_table(table_type="learnings", create_table_if_not_found=True)
+            if table is None:
+                return False
+
+            current_time = int(time.time())
+
+            with self.Session() as sess, sess.begin():
+                stmt = postgresql.insert(table).values(
+                    learning_id=id,
+                    learning_type=learning_type,
+                    namespace=namespace,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    team_id=team_id,
+                    session_id=session_id,
+                    entity_id=entity_id,
+                    entity_type=entity_type,
+                    content=content,
+                    metadata=metadata,
+                    created_at=current_time,
+                    updated_at=current_time,
+                )
+                # RETURNING tells an insert from a conflict; rowcount is not reliable for DO NOTHING.
+                insert_stmt = stmt.on_conflict_do_nothing(index_elements=["learning_id"]).returning(table.c.learning_id)
+                result = sess.execute(insert_stmt)
+                return result.fetchone() is not None
+
+        except Exception as e:
+            log_error(f"Error creating learning: {e}")
+            raise e
+
+    def modify_learning(
+        self,
+        id: str,
+        modify: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Read one learning row under ``SELECT ... FOR UPDATE``, apply ``modify`` and write it back.
+
+        The row lock is held from the read until the transaction commits, so concurrent callers
+        apply their changes one after the other. Never inserts: returns None if the row is gone.
+        """
+        try:
+            table = self._get_table(table_type="learnings")
+            if table is None:
+                return None
+
+            with self.Session() as sess, sess.begin():
+                result = sess.execute(select(table.c.content).where(table.c.learning_id == id).with_for_update())
+                row = result.fetchone()
+                if row is None:
+                    return None
+                current = row[0]
+                updated = modify(current)
+                if updated is None:
+                    return current
+                sess.execute(
+                    table.update().where(table.c.learning_id == id).values(content=updated, updated_at=int(time.time()))
+                )
+                return updated
+
+        except Exception as e:
+            log_error(f"Error modifying learning: {e}")
+            raise e
+
+    def move_learning(
+        self,
+        old_id: str,
+        new_id: str,
+        learning_type: str,
+        modify: Callable[[Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]],
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Move a learning row to a new id in one transaction, merging into a row already there.
+
+        Locks the old row (None if it is gone), inserts the new row empty when missing
+        (ON CONFLICT DO NOTHING) and locks it, calls ``modify(old_content, new_content_or_None)``,
+        writes the result to the new row and deletes the old one. Old row is always locked first,
+        so concurrent moves cannot deadlock.
+        """
+        try:
+            table = self._get_table(table_type="learnings", create_table_if_not_found=True)
+            if table is None:
+                return None
+
+            current_time = int(time.time())
+
+            with self.Session() as sess, sess.begin():
+                old_result = sess.execute(
+                    select(table.c.content).where(table.c.learning_id == old_id).with_for_update()
+                )
+                old_row = old_result.fetchone()
+                if old_row is None:
+                    return None
+                old_content = old_row[0]
+
+                insert_stmt = (
+                    postgresql.insert(table)
+                    .values(
+                        learning_id=new_id,
+                        learning_type=learning_type,
+                        namespace=namespace,
+                        user_id=user_id,
+                        agent_id=agent_id,
+                        team_id=team_id,
+                        session_id=session_id,
+                        entity_id=entity_id,
+                        entity_type=entity_type,
+                        content={},
+                        metadata=metadata,
+                        created_at=current_time,
+                        updated_at=current_time,
+                    )
+                    .on_conflict_do_nothing(index_elements=["learning_id"])
+                    .returning(table.c.learning_id)
+                )
+                # A row that conflicted can be deleted by another transaction before it is locked
+                # below; insert again then, a bounded number of times.
+                inserted = False
+                new_row = None
+                for _attempt in range(3):
+                    inserted = (sess.execute(insert_stmt)).fetchone() is not None
+                    new_result = sess.execute(
+                        select(table.c.content).where(table.c.learning_id == new_id).with_for_update()
+                    )
+                    new_row = new_result.fetchone()
+                    if new_row is not None:
+                        break
+                if new_row is None:
+                    raise RuntimeError(f"could not lock learning {new_id} to move {old_id} onto it")
+                new_content = None if inserted else new_row[0]
+
+                merged = modify(old_content, new_content)
+                if merged is None:
+                    # Abort: roll back (undoes the placeholder insert), change nothing.
+                    raise _MoveAborted()
+                updated = sess.execute(
+                    table.update().where(table.c.learning_id == new_id).values(content=merged, updated_at=current_time)
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError(f"learning {new_id} vanished while moving {old_id} onto it")
+                sess.execute(table.delete().where(table.c.learning_id == old_id))
+                return merged
+
+        except _MoveAborted:
+            return None
+        except Exception as e:
+            log_error(f"Error moving learning: {e}")
             raise e
 
     def delete_user_learnings(self, user_id: str, learning_type: Optional[str] = None) -> int:

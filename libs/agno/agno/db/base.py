@@ -1818,6 +1818,110 @@ class BaseDb(ABC):
         """
         raise NotImplementedError
 
+    def create_learning(
+        self,
+        id: str,
+        learning_type: str,
+        content: Dict[str, Any],
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Insert a learning record only if no row with this id exists. Never overwrites.
+
+        Together with ``modify_learning`` this lets a caller save a record without losing a
+        concurrent write: create the row, and when someone else created it first, merge into
+        theirs with ``modify_learning``.
+
+        Backends that cannot make the check-and-insert atomic leave this unimplemented
+        (``NotImplementedError``); callers then fall back to ``upsert_learning``, whose
+        last-writer-wins behaviour is unchanged.
+
+        Args: the same as ``upsert_learning``.
+
+        Returns:
+            True if the row was created, False if a row with this id already exists.
+        """
+        raise NotImplementedError
+
+    def modify_learning(
+        self,
+        id: str,
+        modify: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically read, change and write one learning record's content.
+
+        The row is read under a lock that is held until the new content is written (Postgres:
+        ``SELECT ... FOR UPDATE`` in one transaction), so two concurrent calls apply their
+        changes one after the other, each to the other's result. It never inserts: a row that
+        was deleted is not re-created.
+
+        Backends that cannot lock leave this unimplemented (``NotImplementedError``); callers
+        then fall back to a plain read followed by ``upsert_learning``, whose last-writer-wins
+        behaviour is unchanged.
+
+        Args:
+            id: The learning ID.
+            modify: Called once, while the lock is held, with the stored content. It returns
+                the new content, or None to leave the row untouched. It must be a quick,
+                synchronous function and must not call the database.
+
+        Returns:
+            The content stored after the call (unchanged if ``modify`` returned None), or None
+            if no row with this id exists.
+        """
+        raise NotImplementedError
+
+    def move_learning(
+        self,
+        old_id: str,
+        new_id: str,
+        learning_type: str,
+        modify: Callable[[Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]],
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically move a learning record to a new id, merging into a record already there.
+
+        In ONE transaction: the old row is read under a lock (Postgres: ``SELECT ... FOR UPDATE``);
+        when it is gone nothing is written and None is returned, so a row deleted meanwhile is
+        not brought back. The new row is then locked, inserted empty first when it does not
+        exist (``INSERT ... ON CONFLICT DO NOTHING``, then ``SELECT ... FOR UPDATE``). ``modify``
+        computes the merged content, which is written to the new row while the old row is
+        deleted.
+
+        Backends that cannot lock leave this unimplemented (``NotImplementedError``); callers
+        then fall back to writing the new row and deleting the old one, which can lose a
+        concurrent change.
+
+        Args:
+            old_id: The learning ID to move from.
+            new_id: The learning ID to move to.
+            learning_type: Used when the new row has to be inserted.
+            modify: Called once, while both locks are held, with the old row's content and the
+                new row's content (None when the new row did not exist). It returns the content
+                to store on the new row, or None to abort the move (nothing changes). It must be
+                a quick, synchronous function and must not call the database.
+            user_id, agent_id, team_id, session_id, namespace, entity_id, entity_type, metadata:
+                Stored on the new row when it is inserted.
+
+        Returns:
+            The content stored on the new row, or None if the old row does not exist (or
+            ``modify`` aborted the move).
+        """
+        raise NotImplementedError
+
     def delete_user_learnings(self, user_id: str, learning_type: Optional[str] = None) -> int:
         """Delete every learning record owned by a user.
 
@@ -4015,6 +4119,110 @@ class AsyncBaseDb(ABC):
 
         Returns:
             True if a row was updated, False if no row with that id exists.
+        """
+        raise NotImplementedError
+
+    async def create_learning(
+        self,
+        id: str,
+        learning_type: str,
+        content: Dict[str, Any],
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Async insert a learning record only if no row with this id exists. Never overwrites.
+
+        Together with ``modify_learning`` this lets a caller save a record without losing a
+        concurrent write: create the row, and when someone else created it first, merge into
+        theirs with ``modify_learning``.
+
+        Backends that cannot make the check-and-insert atomic leave this unimplemented
+        (``NotImplementedError``); callers then fall back to ``upsert_learning``, whose
+        last-writer-wins behaviour is unchanged.
+
+        Args: the same as ``upsert_learning``.
+
+        Returns:
+            True if the row was created, False if a row with this id already exists.
+        """
+        raise NotImplementedError
+
+    async def modify_learning(
+        self,
+        id: str,
+        modify: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Async version: atomically read, change and write one learning record's content.
+
+        The row is read under a lock that is held until the new content is written (Postgres:
+        ``SELECT ... FOR UPDATE`` in one transaction), so two concurrent calls apply their
+        changes one after the other, each to the other's result. It never inserts: a row that
+        was deleted is not re-created.
+
+        Backends that cannot lock leave this unimplemented (``NotImplementedError``); callers
+        then fall back to a plain read followed by ``upsert_learning``, whose last-writer-wins
+        behaviour is unchanged.
+
+        Args:
+            id: The learning ID.
+            modify: Called once, while the lock is held, with the stored content. It returns
+                the new content, or None to leave the row untouched. It must be a quick,
+                synchronous function and must not call the database.
+
+        Returns:
+            The content stored after the call (unchanged if ``modify`` returned None), or None
+            if no row with this id exists.
+        """
+        raise NotImplementedError
+
+    async def move_learning(
+        self,
+        old_id: str,
+        new_id: str,
+        learning_type: str,
+        modify: Callable[[Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]],
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Async Atomically move a learning record to a new id, merging into a record already there.
+
+        In ONE transaction: the old row is read under a lock (Postgres: ``SELECT ... FOR UPDATE``);
+        when it is gone nothing is written and None is returned, so a row deleted meanwhile is
+        not brought back. The new row is then locked, inserted empty first when it does not
+        exist (``INSERT ... ON CONFLICT DO NOTHING``, then ``SELECT ... FOR UPDATE``). ``modify``
+        computes the merged content, which is written to the new row while the old row is
+        deleted.
+
+        Backends that cannot lock leave this unimplemented (``NotImplementedError``); callers
+        then fall back to writing the new row and deleting the old one, which can lose a
+        concurrent change.
+
+        Args:
+            old_id: The learning ID to move from.
+            new_id: The learning ID to move to.
+            learning_type: Used when the new row has to be inserted.
+            modify: Called once, while both locks are held, with the old row's content and the
+                new row's content (None when the new row did not exist). It returns the content
+                to store on the new row, or None to abort the move (nothing changes). It must be
+                a quick, synchronous function and must not call the database.
+            user_id, agent_id, team_id, session_id, namespace, entity_id, entity_type, metadata:
+                Stored on the new row when it is inserted.
+
+        Returns:
+            The content stored on the new row, or None if the old row does not exist (or
+            ``modify`` aborted the move).
         """
         raise NotImplementedError
 
