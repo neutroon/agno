@@ -203,6 +203,58 @@ class TestSync:
         assert merged == {"b": 2, "a": 1, "new": None}
         assert db.move_learning(old_id="missing", new_id=new_id, modify=lambda o, n: {}, **kwargs) is None
 
+    def test_move_learning_survives_the_existing_target_vanishing_before_it_is_locked(self, db, namespace):
+        from sqlalchemy import event
+
+        old_id, new_id = f"old_{uuid.uuid4().hex}", f"new_{uuid.uuid4().hex}"
+        kwargs = dict(learning_type="entity_memory", namespace=namespace, entity_id="e", entity_type="t")
+        db.create_learning(id=old_id, content={"a": 1}, **kwargs)
+        db.create_learning(id=new_id, content={"b": 2}, **kwargs)
+        table = db._get_table(table_type="learnings")
+        fired = []
+
+        def delete_target_before_the_lock(conn, cursor, statement, params, context, executemany):
+            if not fired and "FOR UPDATE" in statement and new_id in str(params):
+                fired.append(True)
+                with db.db_engine.begin() as other:
+                    other.execute(table.delete().where(table.c.learning_id == new_id))
+
+        event.listen(db.db_engine, "before_cursor_execute", delete_target_before_the_lock)
+        try:
+            merged = db.move_learning(
+                old_id=old_id, new_id=new_id, modify=lambda old, new: {**old, "new": new}, **kwargs
+            )
+        finally:
+            event.remove(db.db_engine, "before_cursor_execute", delete_target_before_the_lock)
+        assert fired
+        # The target was re-created empty, so the move wrote to a row it holds; nothing was lost.
+        assert merged == {"a": 1, "new": None}
+        assert db.get_learning_by_id(new_id)["content"] == {"a": 1, "new": None}
+        assert db.get_learning_by_id(old_id) is None
+
+    def test_link_while_a_sibling_upgrades_the_far_end(self, store, db, namespace):
+        store.link_entities(entity="Alice", relation="knows", related_entity="Harbor")
+        sibling = EntityMemoryStore(config=EntityMemoryConfig(db=db, namespace=namespace))
+        real_resolve = store._resolve_for_link
+        calls = []
+
+        def resolve_then_upgrade(entity, **kw):
+            out = real_resolve(entity, **kw)
+            calls.append(entity)
+            if len(calls) == 2:
+                sibling.remember_about(entity="Harbor", entity_type="company", facts=["ships boats"])
+            return out
+
+        store._resolve_for_link = resolve_then_upgrade
+        message = store.link_entities(entity="Bob", relation="works_at", related_entity="Harbor")
+        assert message.startswith("Linked"), message
+        rows = db.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="harbor")
+        assert [r["entity_type"] for r in rows] == ["company"]
+        bob = store.get(entity_id="bob", entity_type="unknown")
+        assert bob is not None and [r["entity_type"] for r in bob.relationships] == ["company"]
+        harbor = store.get(entity_id="harbor", entity_type="company")
+        assert harbor is not None and sorted(r["entity_id"] for r in harbor.relationships) == ["alice", "bob"]
+
 
 @pytest.fixture
 async def adb(namespace):
