@@ -255,6 +255,44 @@ class TestSync:
         harbor = store.get(entity_id="harbor", entity_type="company")
         assert harbor is not None and sorted(r["entity_id"] for r in harbor.relationships) == ["alice", "bob"]
 
+    def test_company_is_not_merged_into_a_person_that_won_the_upgrade(self, store, db, namespace):
+        store.link_entities(entity="Dana", relation="buys_from", related_entity="Quay")
+        sibling = EntityMemoryStore(config=EntityMemoryConfig(db=db, namespace=namespace))
+        real_move = db.move_learning
+
+        def sibling_upgrades_first(**kwargs):
+            db.move_learning = real_move
+            sibling.remember_about(entity="Quay", entity_type="person", facts=["is a person"])
+            return real_move(**kwargs)
+
+        db.move_learning = sibling_upgrades_first
+        message = store.remember_about(entity="Quay", entity_type="company", facts=["sells fish"])
+        db.move_learning = real_move
+        assert "Updated person/quay" not in message, message
+        rows = db.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="quay")
+        assert sorted(r["entity_type"] for r in rows) == ["company", "person"]
+        assert _live(store, "quay", "company") == ["sells fish"]
+        assert _live(store, "quay", "person") == ["is a person"]
+
+    def test_forget_while_a_sibling_upgrades_the_note(self, store, db, namespace):
+        store.link_entities(entity="Alice", relation="uses", related_entity="Dock")
+        sibling = EntityMemoryStore(config=EntityMemoryConfig(db=db, namespace=namespace))
+        real_modify = db.modify_learning
+        fired = []
+
+        def upgrade_then_modify(id, modify):
+            if not fired:
+                fired.append(True)
+                sibling.remember_about(entity="Dock", entity_type="place", facts=["y"])
+            return real_modify(id=id, modify=modify)
+
+        db.modify_learning = upgrade_then_modify
+        message = store.forget(entity="Dock")
+        db.modify_learning = real_modify
+        assert "no longer exists" not in message, message
+        rows = db.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="dock")
+        assert [r["entity_type"] for r in rows] == ["place"]
+
 
 @pytest.fixture
 async def adb(namespace):
@@ -426,3 +464,60 @@ class TestAsync:
         )
         assert merged == {"a": 1, "new": None}
         assert await adb.get_learning_by_id(old_id) is None
+
+    async def test_link_while_a_sibling_upgrades_the_far_end(self, adb, namespace, astore):
+        await astore.alink_entities(entity="Alice", relation="knows", related_entity="Harbor")
+        sibling = EntityMemoryStore(config=EntityMemoryConfig(db=adb, namespace=namespace))
+        real_resolve = astore._aresolve_for_link
+        calls = []
+
+        async def resolve_then_upgrade(entity, **kw):
+            out = await real_resolve(entity, **kw)
+            calls.append(entity)
+            if len(calls) == 2:
+                await sibling.aremember_about(entity="Harbor", entity_type="company", facts=["ships boats"])
+            return out
+
+        astore._aresolve_for_link = resolve_then_upgrade
+        message = await astore.alink_entities(entity="Bob", relation="works_at", related_entity="Harbor")
+        assert message.startswith("Linked"), message
+        rows = await adb.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="harbor")
+        assert [r["entity_type"] for r in rows] == ["company"]
+        bob = await astore.aget(entity_id="bob", entity_type="unknown")
+        assert bob is not None and [r["entity_type"] for r in bob.relationships] == ["company"]
+
+    async def test_forget_while_a_sibling_upgrades_the_note(self, adb, namespace, astore):
+        await astore.alink_entities(entity="Alice", relation="uses", related_entity="Dock")
+        sibling = EntityMemoryStore(config=EntityMemoryConfig(db=adb, namespace=namespace))
+        real_modify = adb.modify_learning
+        fired = []
+
+        async def upgrade_then_modify(id, modify):
+            if not fired:
+                fired.append(True)
+                await sibling.aremember_about(entity="Dock", entity_type="place", facts=["y"])
+            return await real_modify(id=id, modify=modify)
+
+        adb.modify_learning = upgrade_then_modify
+        message = await astore.aforget(entity="Dock")
+        adb.modify_learning = real_modify
+        assert "no longer exists" not in message, message
+        rows = await adb.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="dock")
+        assert [r["entity_type"] for r in rows] == ["place"]
+
+    async def test_company_is_not_merged_into_a_person_that_won_the_upgrade(self, adb, namespace, astore):
+        await astore.alink_entities(entity="Dana", relation="buys_from", related_entity="Quay")
+        sibling = EntityMemoryStore(config=EntityMemoryConfig(db=adb, namespace=namespace))
+        real_move = adb.move_learning
+
+        async def sibling_upgrades_first(**kwargs):
+            adb.move_learning = real_move
+            await sibling.aremember_about(entity="Quay", entity_type="person", facts=["is a person"])
+            return await real_move(**kwargs)
+
+        adb.move_learning = sibling_upgrades_first
+        message = await astore.aremember_about(entity="Quay", entity_type="company", facts=["sells fish"])
+        adb.move_learning = real_move
+        assert "Updated person/quay" not in message, message
+        rows = await adb.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="quay")
+        assert sorted(r["entity_type"] for r in rows) == ["company", "person"]

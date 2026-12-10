@@ -4126,25 +4126,44 @@ class EntityMemoryStore(LearningStore):
         existed_key: Optional[str],
         row_id: str,
         was_unknown: bool,
+        intended_type: Optional[str],
         user_id: Optional[str],
         namespace: str,
-    ) -> Optional[List[str]]:
-        """Row ids to merge a change into when the row read is gone; None when several qualify.
+    ) -> Tuple[Optional[List[str]], bool]:
+        """(row ids to merge a change into, whether any real-typed row exists) for a gone row.
 
-        A placeholder ("unknown") note that is gone may have been upgraded by a sibling run: the
-        single real-typed row left for its entity_id is where the change belongs. Any other
-        gone note was deleted. A row stored under a foreign id may have been replaced by the
-        computed key's row.
+        None for the ids means several qualify. A placeholder ("unknown") note that is gone may
+        have been upgraded by a sibling run. A change that names a type (``intended_type``, from
+        remember_about) only merges into a row whose type can merge with it: a different type is
+        a different entity, and a wrong merge has no unmerge. A change without a type (link,
+        forget) goes to the single real-typed row left for the entity_id. Any other gone note
+        was deleted. A row stored under a foreign id may have been replaced by the computed
+        key's row.
         """
         if was_unknown:
             real: List[str] = []
+            had_real = False
             for row in rows:
                 parsed = self.schema.from_dict(row.get("content"))
                 key = self._row_key_of(row, parsed, user_id, namespace) if parsed is not None else None
-                if parsed is not None and key and key != existed_key and parsed.entity_type != _UNKNOWN_ENTITY_TYPE:
-                    real.append(key)
-            return real if len(real) <= 1 else None
-        return [row_id] if existed_key != row_id else []
+                if parsed is None or not key or key == existed_key or parsed.entity_type == _UNKNOWN_ENTITY_TYPE:
+                    continue
+                had_real = True
+                if intended_type and not _types_can_merge(intended_type, parsed.entity_type):
+                    continue
+                real.append(key)
+            return (real if len(real) <= 1 else None), had_real
+        return ([row_id] if existed_key != row_id else []), False
+
+    def _own_type_reapply_entity(self, entity: EntityMemory, user_id: Optional[str], namespace: str) -> EntityMemory:
+        """A blank placeholder note for ``entity``, to build the change on as a first write."""
+        return self._minimal_entity(
+            entity=entity.name or entity.entity_id,
+            user_id=user_id,
+            agent_id=entity.agent_id,
+            team_id=entity.team_id,
+            namespace=namespace,
+        )
 
     def _follow_gone(
         self,
@@ -4163,13 +4182,33 @@ class EntityMemoryStore(LearningStore):
             if was_unknown
             else []
         )
-        keys = self._upgrade_targets(rows, existed_key, row_id, was_unknown, user_id, namespace)
+        intended = entity.entity_type if entity.entity_type != _UNKNOWN_ENTITY_TYPE else None
+        keys, had_real = self._upgrade_targets(rows, existed_key, row_id, was_unknown, intended, user_id, namespace)
         if keys is None:
             return _AMBIGUOUS
         for key in keys:
+            if intended is None:
+                log_warning(
+                    f"EntityMemoryStore: unknown note {entity.entity_id} was upgraded meanwhile; "
+                    f"the change was merged into its real-typed row {key}"
+                )
             modify, box = self._locked_writer(reapply, key, user_id, namespace)
             if db.modify_learning(id=key, modify=modify) is not None:
                 return _UNCHANGED if box.get("entity") is None else _SAVED
+        if intended and had_real and not keys:
+            # A sibling made the placeholder a different type: this write is its own note, as it
+            # would be had the runs gone one after the other.
+            out = reapply(self._own_type_reapply_entity(entity, user_id, namespace))
+            new_key = self._entity_row_key(out, user_id, namespace) if out is not None else None
+            if out is None or new_key is None:
+                return _FAILED
+            if db.create_learning(
+                id=new_key, **self._learning_kwargs(out, user_id, out.agent_id, out.team_id, namespace)
+            ):
+                return _SAVED
+            modify, box = self._locked_writer(reapply, new_key, user_id, namespace)
+            if db.modify_learning(id=new_key, modify=modify) is not None:
+                return _SAVED
         return _GONE
 
     async def _afollow_gone(
@@ -4189,13 +4228,33 @@ class EntityMemoryStore(LearningStore):
             if was_unknown
             else []
         )
-        keys = self._upgrade_targets(rows, existed_key, row_id, was_unknown, user_id, namespace)
+        intended = entity.entity_type if entity.entity_type != _UNKNOWN_ENTITY_TYPE else None
+        keys, had_real = self._upgrade_targets(rows, existed_key, row_id, was_unknown, intended, user_id, namespace)
         if keys is None:
             return _AMBIGUOUS
         for key in keys:
+            if intended is None:
+                log_warning(
+                    f"EntityMemoryStore: unknown note {entity.entity_id} was upgraded meanwhile; "
+                    f"the change was merged into its real-typed row {key}"
+                )
             modify, box = self._locked_writer(reapply, key, user_id, namespace)
             if await call("modify_learning", id=key, modify=modify) is not None:
                 return _UNCHANGED if box.get("entity") is None else _SAVED
+        if intended and had_real and not keys:
+            out = reapply(self._own_type_reapply_entity(entity, user_id, namespace))
+            new_key = self._entity_row_key(out, user_id, namespace) if out is not None else None
+            if out is None or new_key is None:
+                return _FAILED
+            if await call(
+                "create_learning",
+                id=new_key,
+                **self._learning_kwargs(out, user_id, out.agent_id, out.team_id, namespace),
+            ):
+                return _SAVED
+            modify, box = self._locked_writer(reapply, new_key, user_id, namespace)
+            if await call("modify_learning", id=new_key, modify=modify) is not None:
+                return _SAVED
         return _GONE
 
     def _commit_entity(

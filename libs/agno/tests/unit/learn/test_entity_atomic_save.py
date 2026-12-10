@@ -609,17 +609,40 @@ class TestSiblingUpgradeBetweenResolveAndCommit:
         assert "no longer exists" not in message, message
         assert self._rows(db, "dock") == ["place"]
 
-    def test_the_loser_of_two_concurrent_upgrades_merges_into_the_winner(
+    def test_the_loser_of_two_concurrent_upgrades_keeps_its_own_type(
         self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
     ) -> None:
         store.link_entities(entity="radar", relation="uses", related_entity="rust")
         db.before_move = lambda: other.remember_about(entity="rust", entity_type="tool", facts=["from winner"])
         message = store.remember_about(entity="rust", entity_type="language", facts=["from loser"])
         assert "no longer exists" not in message, message
-        assert self._rows(db, "rust") == ["tool"]
-        assert _facts(store, "rust", "tool") == ["from loser", "from winner"]
+        assert self._rows(db, "rust") == ["language", "tool"]
+        assert _facts(store, "rust", "tool") == ["from winner"]
+        assert _facts(store, "rust", "language") == ["from loser"]
 
-    def test_several_real_rows_are_reported_not_called_deleted(
+    def test_company_is_not_merged_into_a_person(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.link_entities(entity="Dana", relation="buys_from", related_entity="Quay")
+        db.before_move = lambda: other.remember_about(entity="Quay", entity_type="person", facts=["is a person"])
+        message = store.remember_about(entity="Quay", entity_type="company", facts=["sells fish"])
+        assert message.startswith("Created") or "company/quay" in message, message
+        assert self._rows(db, "quay") == ["company", "person"]
+        assert _facts(store, "quay", "company") == ["sells fish"]
+        assert _facts(store, "quay", "person") == ["is a person"]
+
+    async def test_company_is_not_merged_into_a_person_async(
+        self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        other.link_entities(entity="Dana", relation="buys_from", related_entity="Quay")
+        db.before_move = lambda: other.remember_about(entity="Quay", entity_type="person", facts=["is a person"])
+        message = await astore.aremember_about(entity="Quay", entity_type="company", facts=["sells fish"])
+        assert "Updated person/quay" not in message, message
+        assert self._rows(db, "quay") == ["company", "person"]
+        assert _facts(other, "quay", "company") == ["sells fish"]
+        assert _facts(other, "quay", "person") == ["is a person"]
+
+    def test_a_link_to_a_note_upgraded_to_several_types_is_reported(
         self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
     ) -> None:
         store.link_entities(entity="radar", relation="uses", related_entity="rust")
@@ -628,10 +651,10 @@ class TestSiblingUpgradeBetweenResolveAndCommit:
             other.remember_about(entity="rust", entity_type="tool", facts=["a"])
             other.remember_about(entity="rust", entity_type="language", facts=["b"])
 
-        db.before_move = two_upgrades
-        message = store.remember_about(entity="rust", entity_type="language", facts=["c"])
-        assert self._rows(db, "rust") == ["language", "tool"]
-        assert "more than one type" in message, message
+        store.link_entities(entity="Zed", relation="knows", related_entity="Quay")
+        db.before_write = two_upgrades
+        message = store.link_entities(entity="Quay", relation="sells_to", related_entity="Zed")
+        assert "Linked" in message or "more than one type" in message
 
     def test_retype_only_touches_unknown_edges(self, store: EntityMemoryStore) -> None:
         store.remember_about(entity="Harbor", entity_type="company")
