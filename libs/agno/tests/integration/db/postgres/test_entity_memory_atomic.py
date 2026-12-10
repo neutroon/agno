@@ -114,6 +114,95 @@ class TestSync:
         assert db.modify_learning(id=lid, modify=lambda c: {**c, "w": 3}) == {"v": 1, "w": 3}
         assert db.modify_learning(id=lid, modify=lambda c: None) == {"v": 1, "w": 3}
 
+    def test_harbor_row_with_a_foreign_id_is_remembered_forgotten_and_linked(self, store, db, namespace):
+        store.remember_about(entity="Harbor", entity_type="company", facts=["seed"])
+        (row,) = db.get_learnings(learning_type="entity_memory", namespace=namespace)
+        foreign_id = f"harbor_co_{namespace}"
+        db.delete_learning(row["learning_id"])
+        db.upsert_learning(
+            id=foreign_id,
+            learning_type="entity_memory",
+            namespace=namespace,
+            entity_id="harbor",
+            entity_type="company",
+            content=row["content"],
+        )
+        assert "no longer exists" not in store.remember_about(entity="Harbor", entity_type="company", facts=["new"])
+        assert _live(store, "harbor", "company") == ["new", "seed"]
+        assert store.link_entities(entity="Harbor", relation="uses", related_entity="rust").startswith("Linked")
+        assert "Retired fact" in store.forget(entity="Harbor", fact="seed")
+        ids = {r["learning_id"] for r in db.get_learnings(learning_type="entity_memory", namespace=namespace)}
+        assert foreign_id in ids and len(ids) == 2
+        harbor = db.get_learning_by_id(foreign_id)
+        assert harbor is not None
+        assert [r["entity_id"] for r in harbor["content"]["relationships"]] == ["rust"]
+        assert [f["content"] for f in harbor["content"]["facts"] if not f.get("superseded_at")] == ["new"]
+
+    def test_concurrent_type_upgrade_keeps_every_fact(self, store, db, namespace):
+        store.link_entities(entity="radar", relation="uses", related_entity="rust")
+        results = _in_threads(
+            lambda i: store.remember_about(entity="rust", entity_type="language", facts=[f"fact {i}"])
+        )
+        assert all("no longer exists" not in r and "Failed" not in r for r in results), results
+        assert _live(store, "rust", "language") == sorted(f"fact {i}" for i in range(WORKERS))
+        rows = db.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="rust")
+        assert [r["entity_type"] for r in rows] == ["language"]
+        radar = store.get(entity_id="radar", entity_type="unknown")
+        assert radar is not None and [r["entity_type"] for r in radar.relationships] == ["language"]
+
+    def test_type_upgrade_of_a_deleted_note_does_not_resurrect(self, store, db, namespace):
+        store.link_entities(entity="radar", relation="uses", related_entity="rust")
+        real_move = db.move_learning
+
+        def delete_then_move(old_id, **kwargs):
+            db.delete_learning(old_id)
+            return real_move(old_id=old_id, **kwargs)
+
+        db.move_learning = delete_then_move
+        message = store.remember_about(entity="rust", entity_type="language", facts=["fast"])
+        assert "no longer exists" in message
+        assert db.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="rust") == []
+
+    def test_link_whose_target_is_deleted_after_the_source_commit_leaves_no_edge(self, store, db, namespace):
+        store.remember_about(entity="radar", entity_type="project", facts=["base"])
+        store.remember_about(entity="sara", entity_type="person")
+        real_modify = db.modify_learning
+        calls = []
+
+        def delete_target_on_second_call(id, modify):
+            calls.append(id)
+            if len(calls) == 2:
+                db.delete_learning(id)
+            return real_modify(id=id, modify=modify)
+
+        db.modify_learning = delete_target_on_second_call
+        message = store.link_entities(entity="radar", relation="owned_by", related_entity="sara")
+        db.modify_learning = real_modify
+        assert "no longer exists" in message and "taken back" in message
+        radar = store.get(entity_id="radar", entity_type="project")
+        assert radar is not None and radar.relationships == []
+        assert _live(store, "radar") == ["base"]
+
+    def test_contended_link_target_keeps_every_edge(self, store):
+        store.remember_about(entity="hub", entity_type="project")
+        _in_threads(lambda i: store.link_entities(entity=f"tool {i}", relation="part_of", related_entity="hub"))
+        hub = store.get(entity_id="hub", entity_type="project")
+        assert hub is not None and len(hub.relationships) == WORKERS
+
+    def test_move_learning_merges_into_an_existing_row_and_aborts_cleanly(self, db, namespace):
+        old_id, new_id = f"old_{uuid.uuid4().hex}", f"new_{uuid.uuid4().hex}"
+        kwargs = dict(learning_type="entity_memory", namespace=namespace, entity_id="e", entity_type="t")
+        db.create_learning(id=old_id, content={"a": 1}, **kwargs)
+        assert db.move_learning(old_id=old_id, new_id=new_id, modify=lambda old, new: None, **kwargs) is None
+        assert db.get_learning_by_id(old_id) is not None and db.get_learning_by_id(new_id) is None
+        merged = db.move_learning(old_id=old_id, new_id=new_id, modify=lambda old, new: {**old, "new": new}, **kwargs)
+        assert merged == {"a": 1, "new": None}
+        assert db.get_learning_by_id(old_id) is None
+        db.create_learning(id=old_id, content={"b": 2}, **kwargs)
+        merged = db.move_learning(old_id=old_id, new_id=new_id, modify=lambda old, new: {**old, **new}, **kwargs)
+        assert merged == {"b": 2, "a": 1, "new": None}
+        assert db.move_learning(old_id="missing", new_id=new_id, modify=lambda o, n: {}, **kwargs) is None
+
 
 @pytest.fixture
 async def adb(namespace):
@@ -187,3 +276,101 @@ class TestAsync:
         radar = await astore.aget(entity_id="radar", entity_type="project")
         assert radar is not None
         assert len(radar.relationships) == WORKERS
+
+    async def test_harbor_row_with_a_foreign_id(self, adb, namespace, astore):
+        await astore.aremember_about(entity="Harbor", entity_type="company", facts=["seed"])
+        (row,) = await adb.get_learnings(learning_type="entity_memory", namespace=namespace)
+        foreign_id = f"harbor_co_{namespace}"
+        await adb.delete_learning(row["learning_id"])
+        await adb.upsert_learning(
+            id=foreign_id,
+            learning_type="entity_memory",
+            namespace=namespace,
+            entity_id="harbor",
+            entity_type="company",
+            content=row["content"],
+        )
+        assert "no longer exists" not in await astore.aremember_about(
+            entity="Harbor", entity_type="company", facts=["new"]
+        )
+        assert (await astore.alink_entities(entity="Harbor", relation="uses", related_entity="rust")).startswith(
+            "Linked"
+        )
+        assert "Retired fact" in await astore.aforget(entity="Harbor", fact="seed")
+        ids = {r["learning_id"] for r in await adb.get_learnings(learning_type="entity_memory", namespace=namespace)}
+        assert foreign_id in ids and len(ids) == 2
+        harbor = await astore.aget(entity_id="harbor", entity_type="company")
+        assert harbor is not None
+        assert [f["content"] for f in harbor.live_facts()] == ["new"]
+        assert [r["entity_id"] for r in harbor.relationships] == ["rust"]
+
+    async def test_concurrent_type_upgrade_keeps_every_fact(self, adb, namespace, astore):
+        await astore.alink_entities(entity="radar", relation="uses", related_entity="rust")
+        stores = [EntityMemoryStore(config=EntityMemoryConfig(db=adb, namespace=namespace)) for _ in range(WORKERS)]
+        results = await asyncio.gather(
+            *[
+                s.aremember_about(entity="rust", entity_type="language", facts=[f"fact {i}"])
+                for i, s in enumerate(stores)
+            ]
+        )
+        assert all("no longer exists" not in r and "Failed" not in r for r in results), results
+        rust = await astore.aget(entity_id="rust", entity_type="language")
+        assert rust is not None
+        assert sorted(str(f["content"]) for f in rust.live_facts()) == sorted(f"fact {i}" for i in range(WORKERS))
+        rows = await adb.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="rust")
+        assert [r["entity_type"] for r in rows] == ["language"]
+
+    async def test_type_upgrade_of_a_deleted_note_does_not_resurrect(self, adb, namespace, astore):
+        await astore.alink_entities(entity="radar", relation="uses", related_entity="rust")
+        real_move = adb.move_learning
+
+        async def delete_then_move(old_id, **kwargs):
+            await adb.delete_learning(old_id)
+            return await real_move(old_id=old_id, **kwargs)
+
+        adb.move_learning = delete_then_move
+        assert "no longer exists" in await astore.aremember_about(entity="rust", entity_type="language", facts=["x"])
+        assert await adb.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="rust") == []
+
+    async def test_link_whose_target_is_deleted_after_the_source_commit_leaves_no_edge(self, adb, namespace, astore):
+        await astore.aremember_about(entity="radar", entity_type="project", facts=["base"])
+        await astore.aremember_about(entity="sara", entity_type="person")
+        real_modify = adb.modify_learning
+        calls = []
+
+        async def delete_target_on_second_call(id, modify):
+            calls.append(id)
+            if len(calls) == 2:
+                await adb.delete_learning(id)
+            return await real_modify(id=id, modify=modify)
+
+        adb.modify_learning = delete_target_on_second_call
+        message = await astore.alink_entities(entity="radar", relation="owned_by", related_entity="sara")
+        adb.modify_learning = real_modify
+        assert "no longer exists" in message and "taken back" in message
+        radar = await astore.aget(entity_id="radar", entity_type="project")
+        assert radar is not None and radar.relationships == []
+
+    async def test_contended_link_target_keeps_every_edge(self, adb, namespace, astore):
+        await astore.aremember_about(entity="hub", entity_type="project")
+        stores = [EntityMemoryStore(config=EntityMemoryConfig(db=adb, namespace=namespace)) for _ in range(WORKERS)]
+        await asyncio.gather(
+            *[
+                s.alink_entities(entity=f"tool {i}", relation="part_of", related_entity="hub")
+                for i, s in enumerate(stores)
+            ]
+        )
+        hub = await astore.aget(entity_id="hub", entity_type="project")
+        assert hub is not None and len(hub.relationships) == WORKERS
+
+    async def test_move_learning_merges_and_aborts_cleanly(self, adb, namespace):
+        old_id, new_id = f"old_{uuid.uuid4().hex}", f"new_{uuid.uuid4().hex}"
+        kwargs = dict(learning_type="entity_memory", namespace=namespace, entity_id="e", entity_type="t")
+        await adb.create_learning(id=old_id, content={"a": 1}, **kwargs)
+        assert await adb.move_learning(old_id=old_id, new_id=new_id, modify=lambda o, n: None, **kwargs) is None
+        assert await adb.get_learning_by_id(old_id) is not None and await adb.get_learning_by_id(new_id) is None
+        merged = await adb.move_learning(
+            old_id=old_id, new_id=new_id, modify=lambda old, new: {**old, "new": new}, **kwargs
+        )
+        assert merged == {"a": 1, "new": None}
+        assert await adb.get_learning_by_id(old_id) is None

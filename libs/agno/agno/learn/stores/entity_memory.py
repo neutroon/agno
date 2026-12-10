@@ -166,6 +166,8 @@ _UNKNOWN_ENTITY_TYPE = "unknown"
 # Outcomes of an atomic entity write (see EntityMemoryStore._commit_entity).
 _SAVED = "saved"
 _GONE = "gone"
+# The row was read and locked but the change needed nothing written (reapply returned None).
+_UNCHANGED = "unchanged"
 _FAILED = "failed"
 _IRREGULAR_ENTITY_TYPES = {"people": "person", "persons": "person", "companies": "company"}
 
@@ -1123,13 +1125,12 @@ class EntityMemoryStore(LearningStore):
         # so merge onto the row as it stands now rather than the snapshot taken
         # before the call. The async twin holds a lock instead - there, an
         # assistant turn's tool calls really do interleave.
-        existing = self._resolve(
+        existing, existed_key = self._resolve_row(
             entity=entity,
             entity_type=entity_type,
             user_id=user_id,
             namespace=effective_namespace,
         )
-        existed_key = self._entity_row_key(existing, user_id, effective_namespace) if existing is not None else None
         state: Dict[str, Any] = {}
 
         def build(current: Optional[EntityMemory]) -> EntityMemory:
@@ -1181,11 +1182,14 @@ class EntityMemoryStore(LearningStore):
         superseded_count = state["superseded_count"]
 
         if stale_row_key:
-            # The new row is saved; drop the old-typed row so the entity is not doubled.
-            try:
-                self.db.delete_learning(id=stale_row_key)
-            except Exception as e:
-                log_warning(f"EntityMemoryStore.remember_about: failed to delete stale row {stale_row_key}: {e}")
+            # A db with move_learning moved the old-typed row in the commit. Without it the new
+            # row was written blind: drop the old-typed row (the id it was read from) so the
+            # entity is not doubled.
+            if existed_key and not self._can_move(self.db):
+                try:
+                    self.db.delete_learning(id=existed_key)
+                except Exception as e:
+                    log_warning(f"EntityMemoryStore.remember_about: failed to delete stale row {existed_key}: {e}")
             self._repair_far_edge_types(
                 entity_obj=entity_obj,
                 user_id=user_id,
@@ -1267,17 +1271,16 @@ class EntityMemoryStore(LearningStore):
             # judge, and every db call on an async db - so a sibling tool call
             # from the same assistant turn may have created or changed this row
             # since. Merging onto the stale snapshot would overwrite it.
-            existing = await self._aresolve(
+            # Novelty has to be judged against the row we are about to merge
+            # onto, not the pre-lock snapshot: a sibling call carrying the same
+            # sentence would otherwise pass the duplicate check twice and
+            # append it twice.
+            existing, existed_key = await self._aresolve_row(
                 entity=entity,
                 entity_type=entity_type,
                 user_id=user_id,
                 namespace=effective_namespace,
             )
-            # Novelty has to be judged against the row we are about to merge
-            # onto, not the pre-lock snapshot: a sibling call carrying the same
-            # sentence would otherwise pass the duplicate check twice and
-            # append it twice.
-            existed_key = self._entity_row_key(existing, user_id, effective_namespace) if existing is not None else None
             state: Dict[str, Any] = {}
 
             def build(current: Optional[EntityMemory]) -> EntityMemory:
@@ -1329,14 +1332,17 @@ class EntityMemoryStore(LearningStore):
         superseded_count = state["superseded_count"]
 
         if stale_row_key:
-            # The new row is saved; drop the old-typed row so the entity is not doubled.
-            try:
-                if isinstance(self.db, AsyncBaseDb):
-                    await self.db.delete_learning(id=stale_row_key)
-                else:
-                    self.db.delete_learning(id=stale_row_key)
-            except Exception as e:
-                log_warning(f"EntityMemoryStore.aremember_about: failed to delete stale row {stale_row_key}: {e}")
+            # A db with move_learning moved the old-typed row in the commit. Without it the new
+            # row was written blind: drop the old-typed row (the id it was read from) so the
+            # entity is not doubled.
+            if existed_key and not self._can_move(self.db):
+                try:
+                    if isinstance(self.db, AsyncBaseDb):
+                        await self.db.delete_learning(id=existed_key)
+                    else:
+                        self.db.delete_learning(id=existed_key)
+                except Exception as e:
+                    log_warning(f"EntityMemoryStore.aremember_about: failed to delete stale row {existed_key}: {e}")
             await self._arepair_far_edge_types(
                 entity_obj=entity_obj,
                 user_id=user_id,
@@ -1585,7 +1591,7 @@ class EntityMemoryStore(LearningStore):
         for rel in (getattr(entity_obj, "relationships", None) or [])[:max_repairs]:
             if not isinstance(rel, dict):
                 continue
-            far = self.get(
+            far, far_key = self._get_with_key(
                 entity_id=rel.get("entity_id", ""),
                 entity_type=rel.get("entity_type", ""),
                 user_id=user_id,
@@ -1597,7 +1603,7 @@ class EntityMemoryStore(LearningStore):
                 continue
             self._commit_entity(
                 entity=far,
-                existed_key=self._entity_row_key(far, user_id, namespace),
+                existed_key=far_key,
                 reapply=lambda fresh: fresh if self._retype_edges(fresh, entity_obj) else None,
                 user_id=user_id,
                 agent_id=agent_id,
@@ -1618,7 +1624,7 @@ class EntityMemoryStore(LearningStore):
         for rel in (getattr(entity_obj, "relationships", None) or [])[:max_repairs]:
             if not isinstance(rel, dict):
                 continue
-            far = await self.aget(
+            far, far_key = await self._aget_with_key(
                 entity_id=rel.get("entity_id", ""),
                 entity_type=rel.get("entity_type", ""),
                 user_id=user_id,
@@ -1630,7 +1636,7 @@ class EntityMemoryStore(LearningStore):
                 continue
             await self._acommit_entity(
                 entity=far,
-                existed_key=self._entity_row_key(far, user_id, namespace),
+                existed_key=far_key,
                 reapply=lambda fresh: fresh if self._retype_edges(fresh, entity_obj) else None,
                 user_id=user_id,
                 agent_id=agent_id,
@@ -1866,22 +1872,38 @@ class EntityMemoryStore(LearningStore):
             return f"Cannot link {source.entity_type}/{source.entity_id} to itself; nothing was recorded."
 
         # Each end is committed on its own row, with the edge re-added to a fresh copy.
-        for near, near_key, far, direction in (
-            (source, source_key, target, "outgoing"),
-            (target, target_key, source, "incoming"),
+        first_box: Dict[str, Any] = {}
+        for index, (near, near_key, far, direction) in enumerate(
+            (
+                (source, source_key, target, "outgoing"),
+                (target, target_key, source, "incoming"),
+            )
         ):
             label = f"{near.entity_type}/{near.entity_id}"
             self._add_edge(near, far.entity_id, far.entity_type, relation, direction)
             status = self._commit_entity(
                 entity=near,
                 existed_key=near_key,
-                reapply=self._edge_reapply(far, relation, direction),
+                reapply=self._edge_reapply(far, relation, direction, first_box if index == 0 else None),
                 user_id=user_id,
                 agent_id=agent_id,
                 team_id=team_id,
                 namespace=effective_namespace,
             )
             if status == _GONE:
+                if index == 1:
+                    return self._unwind_first_end(
+                        first=source,
+                        first_key=source_key,
+                        first_box=first_box,
+                        gone_label=label,
+                        target=target,
+                        relation=relation,
+                        user_id=user_id,
+                        agent_id=agent_id,
+                        team_id=team_id,
+                        namespace=effective_namespace,
+                    )
                 return self._gone_message(label)
             if status != _SAVED:
                 return "Failed to record the link."
@@ -1941,22 +1963,38 @@ class EntityMemoryStore(LearningStore):
             if source.entity_id == target.entity_id and source.entity_type == target.entity_type:
                 return f"Cannot link {source.entity_type}/{source.entity_id} to itself; nothing was recorded."
 
-            for near, near_key, far, direction in (
-                (source, source_key, target, "outgoing"),
-                (target, target_key, source, "incoming"),
+            first_box: Dict[str, Any] = {}
+            for index, (near, near_key, far, direction) in enumerate(
+                (
+                    (source, source_key, target, "outgoing"),
+                    (target, target_key, source, "incoming"),
+                )
             ):
                 label = f"{near.entity_type}/{near.entity_id}"
                 self._add_edge(near, far.entity_id, far.entity_type, relation, direction)
                 status = await self._acommit_entity(
                     entity=near,
                     existed_key=near_key,
-                    reapply=self._edge_reapply(far, relation, direction),
+                    reapply=self._edge_reapply(far, relation, direction, first_box if index == 0 else None),
                     user_id=user_id,
                     agent_id=agent_id,
                     team_id=team_id,
                     namespace=effective_namespace,
                 )
                 if status == _GONE:
+                    if index == 1:
+                        return await self._aunwind_first_end(
+                            first=source,
+                            first_key=source_key,
+                            first_box=first_box,
+                            gone_label=label,
+                            target=target,
+                            relation=relation,
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            team_id=team_id,
+                            namespace=effective_namespace,
+                        )
                     return self._gone_message(label)
                 if status != _SAVED:
                     return "Failed to record the link."
@@ -1975,14 +2013,138 @@ class EntityMemoryStore(LearningStore):
         near.updated_at = _utc_now_iso()
         return near
 
-    def _edge_reapply(self, far: EntityMemory, relation: str, direction: str) -> Callable[[EntityMemory], EntityMemory]:
-        """A reapply for _commit_entity that adds one edge to the fresh copy of the near end."""
+    def _edge_reapply(
+        self,
+        far: EntityMemory,
+        relation: str,
+        direction: str,
+        box: Optional[Dict[str, Any]] = None,
+    ) -> Callable[[EntityMemory], EntityMemory]:
+        """A reapply for _commit_entity that adds one edge to the fresh copy of the near end.
+
+        ``box["added"]`` reports whether the edge was new on the row as committed, so a caller
+        that has to take it back again does not remove an edge that was already there.
+
+        The far end's type is the one read when the link was resolved. The callback runs under
+        the near row's lock and must not touch the database, so it cannot re-read the far row; if
+        the far end was upgraded from "unknown" meanwhile, remember_about's far-edge repair
+        retypes this edge.
+        """
         far_id, far_type = far.entity_id, far.entity_type
 
         def reapply(fresh: EntityMemory) -> EntityMemory:
+            if box is not None:
+                box["added"] = not self._has_edge(fresh, far_id, far_type, relation, direction)
             return self._add_edge(fresh, far_id, far_type, relation, direction)
 
         return reapply
+
+    @staticmethod
+    def _has_edge(near: EntityMemory, far_id: str, far_type: str, relation: str, direction: str) -> bool:
+        return any(
+            isinstance(r, dict)
+            and r.get("entity_id") == far_id
+            and r.get("relation") == relation
+            and r.get("direction") == direction
+            and r.get("entity_type") == far_type
+            for r in near.relationships or []
+        )
+
+    def _edge_remover(
+        self, far: EntityMemory, relation: str, direction: str
+    ) -> Callable[[EntityMemory], Optional[EntityMemory]]:
+        """A reapply that takes one edge back off the fresh copy of an end (None if it is not there)."""
+        far_id, far_type = far.entity_id, far.entity_type
+
+        def reapply(fresh: EntityMemory) -> Optional[EntityMemory]:
+            if not self._has_edge(fresh, far_id, far_type, relation, direction):
+                return None
+            fresh.relationships = [
+                r
+                for r in fresh.relationships
+                if not (
+                    isinstance(r, dict)
+                    and r.get("entity_id") == far_id
+                    and r.get("relation") == relation
+                    and r.get("direction") == direction
+                    and r.get("entity_type") == far_type
+                )
+            ]
+            fresh.updated_at = _utc_now_iso()
+            return fresh
+
+        return reapply
+
+    @staticmethod
+    def _unwound_message(gone_label: str, removed: bool, first_label: str) -> str:
+        if removed:
+            return (
+                f"{gone_label} no longer exists (it was deleted meanwhile); "
+                f"the link was not recorded and the edge on {first_label} was taken back."
+            )
+        return (
+            f"{gone_label} no longer exists (it was deleted meanwhile); the link was not recorded "
+            f"but the edge on {first_label} could not be taken back."
+        )
+
+    def _unwind_first_end(
+        self,
+        first: EntityMemory,
+        first_key: Optional[str],
+        first_box: Dict[str, Any],
+        gone_label: str,
+        target: EntityMemory,
+        relation: str,
+        user_id: Optional[str],
+        agent_id: Optional[str],
+        team_id: Optional[str],
+        namespace: str,
+    ) -> str:
+        """The second end of a link is gone: take the edge back off the end already committed."""
+        first_label = f"{first.entity_type}/{first.entity_id}"
+        if not first_box.get("added", True):
+            # The edge was already on the first end before this call; leave it.
+            return self._unwound_message(gone_label, True, first_label)
+        key = first_key or self._entity_row_key(first, user_id, namespace)
+        status = self._commit_entity(
+            entity=first,
+            existed_key=key,
+            reapply=self._edge_remover(target, relation, "outgoing"),
+            user_id=user_id,
+            agent_id=agent_id,
+            team_id=team_id,
+            namespace=namespace,
+        )
+        return self._unwound_message(gone_label, status in (_SAVED, _UNCHANGED, _GONE), first_label)
+
+    async def _aunwind_first_end(
+        self,
+        first: EntityMemory,
+        first_key: Optional[str],
+        first_box: Dict[str, Any],
+        gone_label: str,
+        target: EntityMemory,
+        relation: str,
+        user_id: Optional[str],
+        agent_id: Optional[str],
+        team_id: Optional[str],
+        namespace: str,
+    ) -> str:
+        """Async version of _unwind_first_end."""
+        first_label = f"{first.entity_type}/{first.entity_id}"
+        if not first_box.get("added", True):
+            return self._unwound_message(gone_label, True, first_label)
+        key = first_key or self._entity_row_key(first, user_id, namespace)
+        status = await self._acommit_entity(
+            entity=first,
+            existed_key=key,
+            reapply=self._edge_remover(target, relation, "outgoing"),
+            user_id=user_id,
+            agent_id=agent_id,
+            team_id=team_id,
+            namespace=namespace,
+        )
+        return self._unwound_message(gone_label, status in (_SAVED, _UNCHANGED, _GONE), first_label)
 
     def _resolve_for_link(
         self,
@@ -1994,9 +2156,9 @@ class EntityMemoryStore(LearningStore):
         entity_type: Optional[str] = None,
     ) -> Tuple[EntityMemory, Optional[str]]:
         """Resolve an end of a link; (entity, row key it was read from or None if it is new)."""
-        found = self._resolve(entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace)
+        found, key = self._resolve_row(entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace)
         if found is not None:
-            return found, self._entity_row_key(found, user_id, namespace)
+            return found, key
         return (
             self._minimal_entity(
                 entity=entity, user_id=user_id, agent_id=agent_id, team_id=team_id, namespace=namespace
@@ -2014,9 +2176,11 @@ class EntityMemoryStore(LearningStore):
         entity_type: Optional[str] = None,
     ) -> Tuple[EntityMemory, Optional[str]]:
         """Async version of _resolve_for_link."""
-        found = await self._aresolve(entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace)
+        found, key = await self._aresolve_row(
+            entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace
+        )
         if found is not None:
-            return found, self._entity_row_key(found, user_id, namespace)
+            return found, key
         return (
             self._minimal_entity(
                 entity=entity, user_id=user_id, agent_id=agent_id, team_id=team_id, namespace=namespace
@@ -2227,11 +2391,12 @@ class EntityMemoryStore(LearningStore):
         if ambiguous:
             return ambiguous
         entity, qualifier = self._qualified(entity=entity, user_id=user_id, namespace=effective_namespace)
-        entity_obj = self._resolve(entity=entity, entity_type=qualifier, user_id=user_id, namespace=effective_namespace)
+        entity_obj, existed_key = self._resolve_row(
+            entity=entity, entity_type=qualifier, user_id=user_id, namespace=effective_namespace
+        )
         if entity_obj is None:
             return f"No entity found matching {entity!r}."
 
-        existed_key = self._entity_row_key(entity_obj, user_id, effective_namespace)
         result, should_save, detached = self._apply_forget(entity_obj=entity_obj, fact=fact)
         if should_save:
             state: Dict[str, Any] = {"result": result, "detached": detached, "entity": entity_obj}
@@ -2253,6 +2418,9 @@ class EntityMemoryStore(LearningStore):
             )
             if status == _GONE:
                 return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}")
+            if status == _UNCHANGED:
+                # The fresh copy needed no change (someone else already made it): nothing was saved.
+                return str(state["result"])
             if status != _SAVED:
                 return f"Failed to update {entity_obj.entity_type}/{entity_obj.entity_id}."
             result, detached, entity_obj = state["result"], state["detached"], state["entity"]
@@ -2286,13 +2454,12 @@ class EntityMemoryStore(LearningStore):
             if ambiguous:
                 return ambiguous
             entity, qualifier = await self._aqualified(entity=entity, user_id=user_id, namespace=effective_namespace)
-            entity_obj = await self._aresolve(
+            entity_obj, existed_key = await self._aresolve_row(
                 entity=entity, entity_type=qualifier, user_id=user_id, namespace=effective_namespace
             )
             if entity_obj is None:
                 return f"No entity found matching {entity!r}."
 
-            existed_key = self._entity_row_key(entity_obj, user_id, effective_namespace)
             result, should_save, detached = self._apply_forget(entity_obj=entity_obj, fact=fact)
             if should_save:
                 state: Dict[str, Any] = {"result": result, "detached": detached, "entity": entity_obj}
@@ -2314,6 +2481,8 @@ class EntityMemoryStore(LearningStore):
                 )
                 if status == _GONE:
                     return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}")
+                if status == _UNCHANGED:
+                    return str(state["result"])
                 if status != _SAVED:
                     return f"Failed to update {entity_obj.entity_type}/{entity_obj.entity_id}."
                 result, detached, entity_obj = state["result"], state["detached"], state["entity"]
@@ -2663,7 +2832,7 @@ class EntityMemoryStore(LearningStore):
         they are part of the far row's key, and a legacy row's content-recorded
         user can differ from the row's owner.
         """
-        far = self.get(
+        far, existed_key = self._get_with_key(
             entity_id=str(edge.get("entity_id", "")),
             entity_type=str(edge.get("entity_type", "")),
             user_id=user_id,
@@ -2671,7 +2840,6 @@ class EntityMemoryStore(LearningStore):
         )
         if far is None:
             return
-        existed_key = self._entity_row_key(far, user_id, namespace)
         if self._detached(far, entity_obj, edge) is None:
             return
         self._commit_entity(
@@ -2701,7 +2869,7 @@ class EntityMemoryStore(LearningStore):
         The sync helpers no-op against an AsyncBaseDb, which left the far end
         holding an edge the near end had already dropped.
         """
-        far = await self.aget(
+        far, existed_key = await self._aget_with_key(
             entity_id=str(edge.get("entity_id", "")),
             entity_type=str(edge.get("entity_type", "")),
             user_id=user_id,
@@ -2709,7 +2877,6 @@ class EntityMemoryStore(LearningStore):
         )
         if far is None:
             return
-        existed_key = self._entity_row_key(far, user_id, namespace)
         if self._detached(far, entity_obj, edge) is None:
             return
         await self._acommit_entity(
@@ -2735,22 +2902,40 @@ class EntityMemoryStore(LearningStore):
         types), then exact name, then aliases. Matching is deliberately narrow -
         a wrong merge has no unmerge.
         """
+        return self._resolve_row(entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace)[0]
+
+    def _resolve_row(
+        self,
+        entity: str,
+        entity_type: Optional[str],
+        user_id: Optional[str],
+        namespace: str,
+    ) -> Tuple[Optional[EntityMemory], Optional[str]]:
+        """``_resolve`` that also returns the learning_id of the row it read.
+
+        That id, not the key this store would compute for the entity, is what a write back to
+        the note must target: resolution reaches rows stored under other ids.
+        """
         slug = _slugify(entity)
         normalized_type = _normalize_entity_type(entity_type)
 
         if normalized_type:
-            found = self.get(entity_id=slug, entity_type=normalized_type, user_id=user_id, namespace=namespace)
+            found, key = self._get_with_key(
+                entity_id=slug, entity_type=normalized_type, user_id=user_id, namespace=namespace
+            )
             if found is not None:
-                return found
+                return found, key
 
         rows = self._get_rows_by_entity_id(entity_id=slug, user_id=user_id, namespace=namespace)
         for row in rows:
             parsed = self.schema.from_dict(row.get("content"))
             if parsed is not None and _types_can_merge(normalized_type, getattr(parsed, "entity_type", None)):
-                return parsed
+                return parsed, self._row_key_of(row, parsed, user_id, namespace)
 
         candidates = self._name_candidates(entity=entity, user_id=user_id, namespace=namespace)
-        return self._match_name_or_alias(candidates=candidates, entity=entity, entity_type=normalized_type)
+        return self._match_name_or_alias_row(
+            candidates=candidates, entity=entity, user_id=user_id, namespace=namespace, entity_type=normalized_type
+        )
 
     async def _aresolve(
         self,
@@ -2760,22 +2945,38 @@ class EntityMemoryStore(LearningStore):
         namespace: str,
     ) -> Optional[EntityMemory]:
         """Async version of _resolve."""
+        return (await self._aresolve_row(entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace))[
+            0
+        ]
+
+    async def _aresolve_row(
+        self,
+        entity: str,
+        entity_type: Optional[str],
+        user_id: Optional[str],
+        namespace: str,
+    ) -> Tuple[Optional[EntityMemory], Optional[str]]:
+        """Async version of _resolve_row."""
         slug = _slugify(entity)
         normalized_type = _normalize_entity_type(entity_type)
 
         if normalized_type:
-            found = await self.aget(entity_id=slug, entity_type=normalized_type, user_id=user_id, namespace=namespace)
+            found, key = await self._aget_with_key(
+                entity_id=slug, entity_type=normalized_type, user_id=user_id, namespace=namespace
+            )
             if found is not None:
-                return found
+                return found, key
 
         rows = await self._aget_rows_by_entity_id(entity_id=slug, user_id=user_id, namespace=namespace)
         for row in rows:
             parsed = self.schema.from_dict(row.get("content"))
             if parsed is not None and _types_can_merge(normalized_type, getattr(parsed, "entity_type", None)):
-                return parsed
+                return parsed, self._row_key_of(row, parsed, user_id, namespace)
 
         candidates = await self._aname_candidates(entity=entity, user_id=user_id, namespace=namespace)
-        return self._match_name_or_alias(candidates=candidates, entity=entity, entity_type=normalized_type)
+        return self._match_name_or_alias_row(
+            candidates=candidates, entity=entity, user_id=user_id, namespace=namespace, entity_type=normalized_type
+        )
 
     def _write_lock(self) -> Any:
         """The write lock for the running event loop.
@@ -2933,56 +3134,35 @@ class EntityMemoryStore(LearningStore):
         A candidate of a different canonical type is a name collision, not the
         same entity, and is skipped - see ``_types_can_merge``.
         """
+        return self._match_name_or_alias_row(
+            candidates=candidates, entity=entity, user_id=None, namespace="", entity_type=entity_type
+        )[0]
+
+    def _match_name_or_alias_row(
+        self,
+        candidates: List[Dict[str, Any]],
+        entity: str,
+        user_id: Optional[str],
+        namespace: str,
+        entity_type: Optional[str] = None,
+    ) -> Tuple[Optional[EntityMemory], Optional[str]]:
+        """``_match_name_or_alias`` that also returns the matched row's real learning_id."""
         target = _normalize_name(entity)
-        parsed_candidates: List[EntityMemory] = []
+        parsed_candidates: List[Tuple[EntityMemory, Optional[str]]] = []
         for row in self._order_rows(candidates):
             parsed = self.schema.from_dict(row.get("content"))
             if parsed is not None and _types_can_merge(entity_type, getattr(parsed, "entity_type", None)):
-                parsed_candidates.append(parsed)
+                parsed_candidates.append((parsed, self._row_key_of(row, parsed, user_id, namespace)))
 
-        for parsed in parsed_candidates:
+        for parsed, key in parsed_candidates:
             name = getattr(parsed, "name", None)
             if name and _normalize_name(name) == target:
-                return parsed
-        for parsed in parsed_candidates:
+                return parsed, key
+        for parsed, key in parsed_candidates:
             aliases = getattr(parsed, "aliases", None) or []
             if any(_normalize_name(str(alias)) == target for alias in aliases):
-                return parsed
-        return None
-
-    def _resolve_or_create_minimal(
-        self,
-        entity: str,
-        user_id: Optional[str],
-        agent_id: Optional[str],
-        team_id: Optional[str],
-        namespace: str,
-        entity_type: Optional[str] = None,
-    ) -> EntityMemory:
-        """Resolve an entity by name, creating a minimal 'unknown' entity if absent."""
-        found = self._resolve(entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace)
-        if found is not None:
-            return found
-        return self._minimal_entity(
-            entity=entity, user_id=user_id, agent_id=agent_id, team_id=team_id, namespace=namespace
-        )
-
-    async def _aresolve_or_create_minimal(
-        self,
-        entity: str,
-        user_id: Optional[str],
-        agent_id: Optional[str],
-        team_id: Optional[str],
-        namespace: str,
-        entity_type: Optional[str] = None,
-    ) -> EntityMemory:
-        """Async version of _resolve_or_create_minimal."""
-        found = await self._aresolve(entity=entity, entity_type=entity_type, user_id=user_id, namespace=namespace)
-        if found is not None:
-            return found
-        return self._minimal_entity(
-            entity=entity, user_id=user_id, agent_id=agent_id, team_id=team_id, namespace=namespace
-        )
+                return parsed, key
+        return None, None
 
     def _minimal_entity(
         self,
@@ -3088,14 +3268,28 @@ class EntityMemoryStore(LearningStore):
         Returns:
             EntityMemory instance, or None if not found.
         """
+        return self._get_with_key(entity_id=entity_id, entity_type=entity_type, user_id=user_id, namespace=namespace)[0]
+
+    def _get_with_key(
+        self,
+        entity_id: str,
+        entity_type: str,
+        user_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+    ) -> Tuple[Optional[EntityMemory], Optional[str]]:
+        """``get`` that also returns the stored row's real learning_id.
+
+        The id of a row is not always the key this store would compute for it (an external
+        writer, an older id scheme), so a write to the note must target the id it was read from.
+        """
         db = self._sync_db()
         if db is None:
-            return None
+            return None, None
 
         effective_namespace = namespace or self.config.namespace
         if effective_namespace == "user" and not user_id:
             log_warning("EntityMemoryStore.get: namespace='user' requires user_id")
-            return None
+            return None, None
 
         try:
             result = db.get_learning(
@@ -3107,13 +3301,23 @@ class EntityMemoryStore(LearningStore):
             )
 
             if result and result.get("content"):  # type: ignore[union-attr]
-                return self.schema.from_dict(result["content"])  # type: ignore[index]
+                parsed = self.schema.from_dict(result["content"])  # type: ignore[index]
+                if parsed is None:
+                    return None, None
+                return parsed, self._row_key_of(result, parsed, user_id, effective_namespace)
 
-            return None
+            return None, None
 
         except Exception as e:
             log_debug(f"EntityMemoryStore.get failed for {entity_type}/{entity_id}: {e}")
-            return None
+            return None, None
+
+    def _row_key_of(self, row: Any, entity: EntityMemory, user_id: Optional[str], namespace: str) -> Optional[str]:
+        """The learning_id a fetched row is stored under; the computed key when the row carries none."""
+        stored = row.get("learning_id") if hasattr(row, "get") else None
+        if stored:
+            return str(stored)
+        return self._entity_row_key(entity, user_id, namespace)
 
     async def aget(
         self,
@@ -3123,13 +3327,27 @@ class EntityMemoryStore(LearningStore):
         namespace: Optional[str] = None,
     ) -> Optional[EntityMemory]:
         """Async version of get."""
+        return (
+            await self._aget_with_key(
+                entity_id=entity_id, entity_type=entity_type, user_id=user_id, namespace=namespace
+            )
+        )[0]
+
+    async def _aget_with_key(
+        self,
+        entity_id: str,
+        entity_type: str,
+        user_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+    ) -> Tuple[Optional[EntityMemory], Optional[str]]:
+        """Async version of _get_with_key."""
         if not self.db:
-            return None
+            return None, None
 
         effective_namespace = namespace or self.config.namespace
         if effective_namespace == "user" and not user_id:
             log_warning("EntityMemoryStore.aget: namespace='user' requires user_id")
-            return None
+            return None, None
 
         try:
             if isinstance(self.db, AsyncBaseDb):
@@ -3150,13 +3368,16 @@ class EntityMemoryStore(LearningStore):
                 )
 
             if result and result.get("content"):
-                return self.schema.from_dict(result["content"])
+                parsed = self.schema.from_dict(result["content"])
+                if parsed is None:
+                    return None, None
+                return parsed, self._row_key_of(result, parsed, user_id, effective_namespace)
 
-            return None
+            return None, None
 
         except Exception as e:
             log_debug(f"EntityMemoryStore.aget failed for {entity_type}/{entity_id}: {e}")
-            return None
+            return None, None
 
     def list_entities(
         self,
@@ -3725,6 +3946,33 @@ class EntityMemoryStore(LearningStore):
             content=entity.to_dict(),
         )
 
+    @staticmethod
+    def _overrides(db: Any, *names: str) -> bool:
+        """True when the db really implements every named method.
+
+        BaseDb / AsyncBaseDb declare these as ``NotImplementedError`` stubs, so a mere hasattr is
+        always true for them. Compare against the base instead of catching NotImplementedError
+        around the call, which would also swallow one raised inside a callback.
+        """
+        base: Any = None
+        if isinstance(db, AsyncBaseDb):
+            base = AsyncBaseDb
+        elif isinstance(db, BaseDb):
+            base = BaseDb
+        for name in names:
+            if base is None:
+                if not callable(getattr(db, name, None)):
+                    return False
+            elif getattr(type(db), name, None) is getattr(base, name, None):
+                return False
+        return True
+
+    def _atomic_supported(self, db: Any) -> bool:
+        return self._overrides(db, "create_learning", "modify_learning")
+
+    def _can_move(self, db: Any) -> bool:
+        return self._atomic_supported(db) and self._overrides(db, "move_learning")
+
     def _locked_writer(
         self,
         reapply: Callable[[EntityMemory], Optional[EntityMemory]],
@@ -3736,7 +3984,7 @@ class EntityMemoryStore(LearningStore):
 
         The callback re-applies the change to the locked row. When the change moved
         the entity to another row (an unknown -> real type upgrade) it writes
-        nothing here; the caller writes the new row.
+        nothing here and reports it in ``box["moved"]``; the caller then moves the row.
         """
         box: Dict[str, Any] = {}
 
@@ -3744,13 +3992,92 @@ class EntityMemoryStore(LearningStore):
             fresh = self.schema.from_dict(content)
             if fresh is None:
                 raise ValueError("stored entity could not be parsed")
+            before_type = fresh.entity_type
             out = reapply(fresh)
             box["entity"] = out
-            if out is None or self._entity_row_key(out, user_id, namespace) != row_key:
+            if out is None:
+                return None
+            if out.entity_type != before_type:
+                box["moved"] = out
                 return None
             return out.to_dict()
 
         return modify, box
+
+    def _move_writer(
+        self, reapply: Callable[[EntityMemory], Optional[EntityMemory]]
+    ) -> Tuple[Callable[[Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]], Dict[str, Any]]:
+        """The ``modify`` callback for move_learning: the locked old row with the change applied,
+        folded into the row already at the new id when there is one."""
+        box: Dict[str, Any] = {}
+
+        def modify(old_content: Dict[str, Any], new_content: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            fresh_old = self.schema.from_dict(old_content)
+            if fresh_old is None:
+                raise ValueError("stored entity could not be parsed")
+            out = reapply(fresh_old)
+            if out is None:
+                box["aborted"] = True
+                return None
+            if new_content is not None:
+                existing_new = self.schema.from_dict(new_content)
+                if existing_new is None:
+                    raise ValueError("stored entity could not be parsed")
+                out = self._fold_entities(into=existing_new, other=out)
+            box["entity"] = out
+            return out.to_dict()
+
+        return modify, box
+
+    @staticmethod
+    def _fold_entities(into: EntityMemory, other: EntityMemory) -> EntityMemory:
+        """Merge ``other`` (the upgraded note) into ``into`` (the note already at the new id).
+
+        ``into`` wins on scalar fields; lists are unioned without duplicates.
+        """
+        if not into.description:
+            into.description = other.description
+        into.properties = {**(other.properties or {}), **(into.properties or {})}
+
+        fact_ids = {f.get("id") for f in into.facts if isinstance(f, dict) and f.get("id")}
+        fact_texts = {
+            _normalize_fact_text(str(f.get("content", "")))
+            for f in into.facts
+            if isinstance(f, dict) and not f.get("superseded_at")
+        }
+        for fact in other.facts:
+            if not isinstance(fact, dict):
+                continue
+            text = _normalize_fact_text(str(fact.get("content", "")))
+            if fact.get("id") in fact_ids or (not fact.get("superseded_at") and text in fact_texts):
+                continue
+            into.facts.append(fact)
+
+        seen_events = {(e.get("content"), e.get("date")) for e in into.events if isinstance(e, dict)}
+        for event in other.events:
+            if isinstance(event, dict) and (event.get("content"), event.get("date")) not in seen_events:
+                into.events.append(event)
+
+        def edge_key(r: Dict[str, Any]) -> Tuple[Any, ...]:
+            return (r.get("entity_id"), r.get("relation"), r.get("direction"), r.get("entity_type"))
+
+        seen_edges = {edge_key(r) for r in into.relationships if isinstance(r, dict)}
+        for rel in other.relationships:
+            if isinstance(rel, dict) and edge_key(rel) not in seen_edges:
+                into.relationships.append(rel)
+
+        aliases = list(into.aliases or [])
+        known = {_normalize_name(n) for n in [into.name or "", *aliases] if n}
+        for alias in [other.name or "", *(other.aliases or [])]:
+            if alias and _normalize_name(alias) not in known and len(aliases) < 8:
+                aliases.append(alias)
+                known.add(_normalize_name(alias))
+        into.aliases = aliases
+
+        if not getattr(other, "archived_at", None):
+            into.archived_at = None
+        into.updated_at = _utc_now_iso()
+        return into
 
     def _commit_entity(
         self,
@@ -3766,15 +4093,16 @@ class EntityMemoryStore(LearningStore):
 
         Args:
             entity: The entity as changed on the snapshot this run read.
-            existed_key: Row key of the row the snapshot was read from, or None when
-                the entity is new (nothing was found).
+            existed_key: The learning_id of the row the snapshot was read from (not a key
+                computed from the entity: resolution reaches rows stored under other ids),
+                or None when the entity is new (nothing was found).
             reapply: Applies the same change to a fresh copy of the row and returns the
                 entity to write, or None when there is nothing to write. It runs under
                 the row lock and must not touch the database.
 
         Returns:
-            _SAVED, _GONE (the row existed when read and has been deleted since; nothing
-            was written) or _FAILED.
+            _SAVED, _UNCHANGED (reapply found nothing to write), _GONE (the row existed when
+            read and has been deleted since; nothing was written) or _FAILED.
         """
         db = self._sync_db()
         if db is None:
@@ -3784,7 +4112,8 @@ class EntityMemoryStore(LearningStore):
         if row_id is None:
             log_warning("EntityMemoryStore._commit_entity: namespace='user' requires user_id; nothing was saved")
             return _FAILED
-        if not (hasattr(db, "create_learning") and hasattr(db, "modify_learning")):
+        if not self._atomic_supported(db):
+            # This db cannot lock: previous behaviour, last writer wins.
             return _SAVED if self._save_entity(entity, user_id, agent_id, team_id, effective_namespace) else _FAILED
         try:
             if existed_key is None:
@@ -3799,14 +4128,35 @@ class EntityMemoryStore(LearningStore):
             modify, box = self._locked_writer(reapply, existed_key, user_id, effective_namespace)
             stored = db.modify_learning(id=existed_key, modify=modify)
             if stored is None:
-                return _GONE
-            moved = box.get("entity")
-            if moved is not None and self._entity_row_key(moved, user_id, effective_namespace) != existed_key:
+                if existed_key == row_id:
+                    return _GONE
+                # The row read is gone. When the note now lives at the key this entity belongs
+                # at (a sibling run upgraded it from "unknown"), merge into that row; otherwise
+                # it was deleted and stays deleted.
+                modify2, box2 = self._locked_writer(reapply, row_id, user_id, effective_namespace)
+                if db.modify_learning(id=row_id, modify=modify2) is None:
+                    return _GONE
+                return _UNCHANGED if box2.get("entity") is None else _SAVED
+            moved = box.get("moved")
+            if moved is None:
+                return _UNCHANGED if box.get("entity") is None else _SAVED
+            if not self._can_move(db):
                 return _SAVED if self._save_entity(moved, user_id, agent_id, team_id, effective_namespace) else _FAILED
-            return _SAVED
-        except NotImplementedError:
-            # This db cannot lock: previous behaviour, last writer wins.
-            return _SAVED if self._save_entity(entity, user_id, agent_id, team_id, effective_namespace) else _FAILED
+            new_id = self._entity_row_key(moved, user_id, effective_namespace)
+            move_modify, move_box = self._move_writer(reapply)
+            kwargs = self._learning_kwargs(moved, user_id, agent_id, team_id, effective_namespace)
+            kwargs.pop("content")
+            merged = db.move_learning(old_id=existed_key, new_id=new_id, modify=move_modify, **kwargs)
+            if merged is not None:
+                return _SAVED
+            if move_box.get("aborted"):
+                return _UNCHANGED
+            # The old row is gone: deleted, or upgraded by a sibling run. Merge into the new
+            # row when it exists; otherwise the note was deleted and stays deleted.
+            modify2, box2 = self._locked_writer(reapply, str(new_id), user_id, effective_namespace)
+            if db.modify_learning(id=str(new_id), modify=modify2) is None:
+                return _GONE
+            return _UNCHANGED if box2.get("entity") is None else _SAVED
         except Exception as e:
             log_debug(f"EntityMemoryStore._commit_entity failed: {e}")
             return _FAILED
@@ -3836,7 +4186,7 @@ class EntityMemoryStore(LearningStore):
             result = getattr(self.db, name)(**kwargs)
             return await result if inspect.isawaitable(result) else result
 
-        if not (hasattr(self.db, "create_learning") and hasattr(self.db, "modify_learning")):
+        if not self._atomic_supported(self.db):
             saved = await self._asave_entity(entity, user_id, agent_id, team_id, effective_namespace)
             return _SAVED if saved else _FAILED
         try:
@@ -3853,15 +4203,31 @@ class EntityMemoryStore(LearningStore):
             modify, box = self._locked_writer(reapply, existed_key, user_id, effective_namespace)
             stored = await call("modify_learning", id=existed_key, modify=modify)
             if stored is None:
-                return _GONE
-            moved = box.get("entity")
-            if moved is not None and self._entity_row_key(moved, user_id, effective_namespace) != existed_key:
+                if existed_key == row_id:
+                    return _GONE
+                modify2, box2 = self._locked_writer(reapply, row_id, user_id, effective_namespace)
+                if await call("modify_learning", id=row_id, modify=modify2) is None:
+                    return _GONE
+                return _UNCHANGED if box2.get("entity") is None else _SAVED
+            moved = box.get("moved")
+            if moved is None:
+                return _UNCHANGED if box.get("entity") is None else _SAVED
+            if not self._can_move(self.db):
                 saved = await self._asave_entity(moved, user_id, agent_id, team_id, effective_namespace)
                 return _SAVED if saved else _FAILED
-            return _SAVED
-        except NotImplementedError:
-            saved = await self._asave_entity(entity, user_id, agent_id, team_id, effective_namespace)
-            return _SAVED if saved else _FAILED
+            new_id = self._entity_row_key(moved, user_id, effective_namespace)
+            move_modify, move_box = self._move_writer(reapply)
+            kwargs = self._learning_kwargs(moved, user_id, agent_id, team_id, effective_namespace)
+            kwargs.pop("content")
+            merged = await call("move_learning", old_id=existed_key, new_id=new_id, modify=move_modify, **kwargs)
+            if merged is not None:
+                return _SAVED
+            if move_box.get("aborted"):
+                return _UNCHANGED
+            modify2, box2 = self._locked_writer(reapply, str(new_id), user_id, effective_namespace)
+            if await call("modify_learning", id=str(new_id), modify=modify2) is None:
+                return _GONE
+            return _UNCHANGED if box2.get("entity") is None else _SAVED
         except Exception as e:
             log_debug(f"EntityMemoryStore._acommit_entity failed: {e}")
             return _FAILED

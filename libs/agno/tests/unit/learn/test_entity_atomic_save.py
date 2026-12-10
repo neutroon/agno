@@ -24,6 +24,7 @@ class LockingDb(RecordingLearningDb):
     def __init__(self) -> None:
         super().__init__()
         self.before_write: Optional[Callable[[], None]] = None
+        self.before_move: Optional[Callable[[], None]] = None
 
     # A real db hands back a fresh copy on every read; the base fake shares its row dicts, so an
     # in-place change of a read copy would leak into the stored row.
@@ -55,6 +56,28 @@ class LockingDb(RecordingLearningDb):
             row["content"] = updated
         return row["content"]
 
+    def move_learning(
+        self,
+        old_id: str,
+        new_id: str,
+        learning_type: str,
+        modify: Callable[[Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]],
+        **kwargs: Any,
+    ) -> Any:
+        hook, self.before_move = self.before_move, None
+        if hook is not None:
+            hook()
+        old = self.rows.get(old_id)
+        if old is None:
+            return None
+        existing = self.rows.get(new_id)
+        merged = modify(copy.deepcopy(old["content"]), copy.deepcopy(existing["content"]) if existing else None)
+        if merged is None:
+            return None
+        self.upsert_learning(new_id, learning_type=learning_type, content=merged, **kwargs)
+        del self.rows[old_id]
+        return merged
+
 
 def _async_wrap(inner: LockingDb) -> AsyncBaseDb:
     class FakeAsyncDb(AsyncBaseDb):
@@ -78,6 +101,9 @@ def _async_wrap(inner: LockingDb) -> AsyncBaseDb:
 
         async def modify_learning(self, id: str, modify: Any) -> Any:
             return inner.modify_learning(id, modify)
+
+        async def move_learning(self, **kwargs: Any) -> Any:
+            return inner.move_learning(**kwargs)
 
     FakeAsyncDb.__abstractmethods__ = frozenset()  # type: ignore[attr-defined]
     return FakeAsyncDb()
@@ -263,13 +289,266 @@ class TestDbsWithoutTheAtomicPairKeepWorking:
         store.remember_about(entity="radar", entity_type="project", facts=["b"])
         assert _facts(store, "radar") == ["a", "b"]
 
-    def test_db_that_raises_not_implemented_falls_back(self, db: LockingDb) -> None:
-        def unsupported(*args: Any, **kwargs: Any) -> Any:
-            raise NotImplementedError
+    def test_base_db_without_the_pair_falls_back_to_a_blind_save(self, db: LockingDb) -> None:
+        from agno.db.base import BaseDb
 
-        db.create_learning = unsupported  # type: ignore[method-assign]
-        db.modify_learning = unsupported  # type: ignore[method-assign]
-        store = EntityMemoryStore(config=EntityMemoryConfig(db=db))  # type: ignore[arg-type]
+        class StubDb(BaseDb):
+            def __init__(self) -> None:
+                pass
+
+            def get_learning(self, **kwargs: Any) -> Any:
+                return db.get_learning(**kwargs)
+
+            def get_learnings(self, **kwargs: Any) -> Any:
+                return db.get_learnings(**kwargs)
+
+            def upsert_learning(self, **kwargs: Any) -> None:
+                db.upsert_learning(**kwargs)
+
+            def delete_learning(self, id: str) -> bool:
+                return db.delete_learning(id)
+
+        StubDb.__abstractmethods__ = frozenset()  # type: ignore[attr-defined]
+        store = EntityMemoryStore(config=EntityMemoryConfig(db=StubDb()))
         store.remember_about(entity="radar", entity_type="project", facts=["a"])
         store.remember_about(entity="radar", entity_type="project", facts=["b"])
         assert _facts(store, "radar") == ["a", "b"]
+        # The type upgrade still replaces the old row.
+        store.link_entities(entity="radar", relation="uses", related_entity="rust")
+        store.remember_about(entity="rust", entity_type="language", facts=["fast"])
+        assert [r["entity_type"] for r in db.rows.values() if r["entity_id"] == "rust"] == ["language"]
+
+    def test_not_implemented_inside_the_callback_is_not_a_missing_feature(
+        self, db: LockingDb, store: EntityMemoryStore
+    ) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["a"])
+        entity = store.get(entity_id="radar", entity_type="project")
+        assert entity is not None
+        (row_id,) = db.rows
+
+        def reapply(fresh: Any) -> Any:
+            raise NotImplementedError
+
+        status = store._commit_entity(entity=entity, existed_key=row_id, reapply=reapply)
+        assert status == "failed"
+        assert _facts(store, "radar") == ["a"]
+
+
+def _rekey(db: LockingDb, entity_id: str, entity_type: str, new_id: str) -> None:
+    (old_id,) = [k for k, r in db.rows.items() if r["entity_id"] == entity_id and r["entity_type"] == entity_type]
+    row = db.rows.pop(old_id)
+    row["learning_id"] = new_id
+    db.rows[new_id] = row
+
+
+class TestRowsStoredUnderAnotherId:
+    """_resolve reaches rows whose id is not the key this store computes (external writers)."""
+
+    def _seed(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="Harbor", entity_type="company", facts=["seed"])
+        _rekey(db, "harbor", "company", "harbor_co_global")
+
+    def test_remember_about(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        self._seed(db, store)
+        message = store.remember_about(entity="Harbor", entity_type="company", facts=["new fact"])
+        assert "no longer exists" not in message
+        assert list(db.rows) == ["harbor_co_global"]
+        assert _facts(store, "harbor", "company") == ["new fact", "seed"]
+
+    async def test_aremember_about(self, db: LockingDb, astore: EntityMemoryStore, store: EntityMemoryStore) -> None:
+        self._seed(db, store)
+        message = await astore.aremember_about(entity="Harbor", entity_type="company", facts=["new fact"])
+        assert "no longer exists" not in message
+        assert list(db.rows) == ["harbor_co_global"]
+        assert _facts(store, "harbor", "company") == ["new fact", "seed"]
+
+    def test_forget(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        self._seed(db, store)
+        assert "Retired fact" in store.forget(entity="Harbor", fact="seed")
+        assert list(db.rows) == ["harbor_co_global"]
+        assert _facts(store, "harbor", "company") == []
+
+    async def test_aforget(self, db: LockingDb, astore: EntityMemoryStore, store: EntityMemoryStore) -> None:
+        self._seed(db, store)
+        assert "Retired fact" in await astore.aforget(entity="Harbor", fact="seed")
+        assert list(db.rows) == ["harbor_co_global"]
+        assert _facts(store, "harbor", "company") == []
+
+    def test_link_writes_the_row_and_the_far_edge_is_repaired_and_detached(
+        self, db: LockingDb, store: EntityMemoryStore
+    ) -> None:
+        self._seed(db, store)
+        store.remember_about(entity="sara", entity_type="person")
+        message = store.link_entities(entity="Harbor", relation="run_by", related_entity="sara")
+        assert message.startswith("Linked"), message
+        assert sorted(db.rows) == sorted(["harbor_co_global", next(k for k in db.rows if k != "harbor_co_global")])
+        harbor = store.get(entity_id="harbor", entity_type="company")
+        assert harbor is not None and [r["entity_id"] for r in harbor.relationships] == ["sara"]
+        # forgetting the edge on the far end detaches it from the row with the other id
+        sara = store.get(entity_id="sara", entity_type="person")
+        assert sara is not None and [r["entity_id"] for r in sara.relationships] == ["harbor"]
+        store.forget(entity="Harbor", fact="run_by")
+        sara = store.get(entity_id="sara", entity_type="person")
+        assert sara is not None and sara.relationships == []
+
+    async def test_alink(self, db: LockingDb, astore: EntityMemoryStore, store: EntityMemoryStore) -> None:
+        self._seed(db, store)
+        store.remember_about(entity="sara", entity_type="person")
+        message = await astore.alink_entities(entity="sara", relation="runs", related_entity="Harbor")
+        assert message.startswith("Linked"), message
+        harbor = store.get(entity_id="harbor", entity_type="company")
+        assert harbor is not None and [r["entity_id"] for r in harbor.relationships] == ["sara"]
+        assert "harbor_co_global" in db.rows and len(db.rows) == 2
+
+
+class TestTypeUpgradeIsAtomic:
+    def _upgrade_setup(self, store: EntityMemoryStore) -> None:
+        store.link_entities(entity="radar", relation="uses", related_entity="rust")
+
+    def _rust_rows(self, db: LockingDb) -> List[str]:
+        return sorted(r["entity_type"] for r in db.rows.values() if r["entity_id"] == "rust")
+
+    def test_a_sibling_upgrade_in_flight_keeps_both_facts(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        self._upgrade_setup(store)
+        db.before_move = lambda: other.remember_about(entity="rust", entity_type="language", facts=["from other"])
+        message = store.remember_about(entity="rust", entity_type="language", facts=["from this"])
+        assert "no longer exists" not in message
+        assert self._rust_rows(db) == ["language"]
+        assert _facts(store, "rust", "language") == ["from other", "from this"]
+
+    async def test_a_sibling_upgrade_in_flight_keeps_both_facts_async(
+        self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        self._upgrade_setup(other)
+        db.before_move = lambda: other.remember_about(entity="rust", entity_type="language", facts=["from other"])
+        message = await astore.aremember_about(entity="rust", entity_type="language", facts=["from this"])
+        assert "no longer exists" not in message
+        assert self._rust_rows(db) == ["language"]
+        assert _facts(other, "rust", "language") == ["from other", "from this"]
+
+    def test_a_new_row_that_appears_first_is_merged_not_overwritten(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        self._upgrade_setup(store)
+
+        def other_creates_the_language_row() -> None:
+            # A note typed language appears while the unknown one still exists.
+            other.db.upsert_learning(  # type: ignore[union-attr]
+                id=store._build_entity_db_id("rust", "language", "global"),
+                learning_type="entity_memory",
+                entity_id="rust",
+                entity_type="language",
+                namespace="global",
+                content={
+                    "entity_id": "rust",
+                    "entity_type": "language",
+                    "name": "rust",
+                    "facts": [{"id": "zz", "content": "memory safe"}],
+                    "namespace": "global",
+                },
+            )
+
+        db.before_move = other_creates_the_language_row
+        store.remember_about(entity="rust", entity_type="language", facts=["fast"])
+        assert self._rust_rows(db) == ["language"]
+        assert _facts(store, "rust", "language") == ["fast", "memory safe"]
+        language = store.get(entity_id="rust", entity_type="language")
+        assert language is not None and [r["entity_id"] for r in language.relationships] == ["radar"]
+
+    def test_deleted_mid_flight_does_not_resurrect(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        self._upgrade_setup(store)
+        db.before_move = lambda: _delete_row(db, "rust", "unknown")
+        assert "no longer exists" in store.remember_about(entity="rust", entity_type="language", facts=["fast"])
+        assert self._rust_rows(db) == []
+
+    async def test_deleted_mid_flight_does_not_resurrect_async(
+        self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        self._upgrade_setup(other)
+        db.before_move = lambda: _delete_row(db, "rust", "unknown")
+        assert "no longer exists" in await astore.aremember_about(entity="rust", entity_type="language", facts=["fast"])
+        assert self._rust_rows(db) == []
+
+    def test_far_edges_are_repaired_after_the_move(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        self._upgrade_setup(store)
+        store.remember_about(entity="rust", entity_type="language", facts=["fast"])
+        radar = store.get(entity_id="radar", entity_type="unknown")
+        assert radar is not None and [r["entity_type"] for r in radar.relationships] == ["language"]
+
+
+class TestLinkHalfWrite:
+    def _arm_target_delete(self, db: LockingDb, entity_id: str, entity_type: str) -> None:
+        # The first write (the source end) arms the delete that lands before the second.
+        db.before_write = lambda: setattr(db, "before_write", lambda: _delete_row(db, entity_id, entity_type))
+
+    def test_target_deleted_after_the_source_commit(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["base"])
+        store.remember_about(entity="sara", entity_type="person")
+        self._arm_target_delete(db, "sara", "person")
+        store.entity_updated = False
+        message = store.link_entities(entity="radar", relation="owned_by", related_entity="sara")
+        assert "no longer exists" in message and "taken back" in message
+        assert not message.startswith("Linked")
+        radar = store.get(entity_id="radar", entity_type="project")
+        assert radar is not None and radar.relationships == []
+        assert _facts(store, "radar") == ["base"]
+        assert store.entity_updated is False
+
+    async def test_target_deleted_after_the_source_commit_async(
+        self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        other.remember_about(entity="radar", entity_type="project", facts=["base"])
+        other.remember_about(entity="sara", entity_type="person")
+        self._arm_target_delete(db, "sara", "person")
+        message = await astore.alink_entities(entity="radar", relation="owned_by", related_entity="sara")
+        assert "no longer exists" in message and "taken back" in message
+        radar = other.get(entity_id="radar", entity_type="project")
+        assert radar is not None and radar.relationships == []
+
+    def test_an_edge_that_was_already_there_is_kept(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project")
+        store.remember_about(entity="sara", entity_type="person")
+        assert store.link_entities(entity="radar", relation="owned_by", related_entity="sara").startswith("Linked")
+        self._arm_target_delete(db, "sara", "person")
+        message = store.link_entities(entity="radar", relation="owned_by", related_entity="sara")
+        assert "no longer exists" in message
+        radar = store.get(entity_id="radar", entity_type="project")
+        assert radar is not None and len(radar.relationships) == 1
+
+    def test_contended_target_keeps_every_change(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.remember_about(entity="radar", entity_type="project")
+        store.remember_about(entity="sara", entity_type="person")
+        db.before_write = lambda: setattr(
+            db,
+            "before_write",
+            lambda: other.remember_about(entity="sara", entity_type="person", facts=["from other run"]),
+        )
+        assert store.link_entities(entity="radar", relation="owned_by", related_entity="sara").startswith("Linked")
+        assert _facts(store, "sara", "person") == ["from other run"]
+        sara = store.get(entity_id="sara", entity_type="person")
+        assert sara is not None and [r["entity_id"] for r in sara.relationships] == ["radar"]
+
+
+class TestForgetReportsOnlyWhatWasSaved:
+    def test_forget_that_the_fresh_copy_no_longer_needs(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["old plan", "keep me"])
+        db.before_write = lambda: other.forget(entity="radar", fact="old plan")
+        store.entity_updated = False
+        message = store.forget(entity="radar", fact="old plan")
+        assert "Retired fact" not in message
+        assert store.entity_updated is False
+        assert _facts(store, "radar") == ["keep me"]
+
+    async def test_aforget(self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        other.remember_about(entity="radar", entity_type="project", facts=["old plan", "keep me"])
+        db.before_write = lambda: other.forget(entity="radar", fact="old plan")
+        astore.entity_updated = False
+        message = await astore.aforget(entity="radar", fact="old plan")
+        assert "Retired fact" not in message
+        assert astore.entity_updated is False
