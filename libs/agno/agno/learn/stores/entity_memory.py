@@ -4265,7 +4265,7 @@ class EntityMemoryStore(LearningStore):
             _, found_key = self._get_with_key(
                 entity_id=moved.entity_id, entity_type=moved.entity_type, user_id=user_id, namespace=effective_namespace
             )
-            new_id = found_key or self._entity_row_key(moved, user_id, effective_namespace)
+            new_id = str(found_key or self._entity_row_key(moved, user_id, effective_namespace))
             move_modify, move_box = self._move_writer(reapply)
             kwargs = self._learning_kwargs(moved, user_id, agent_id, team_id, effective_namespace)
             kwargs.pop("content")
@@ -4336,7 +4336,7 @@ class EntityMemoryStore(LearningStore):
             _, found_key = await self._aget_with_key(
                 entity_id=moved.entity_id, entity_type=moved.entity_type, user_id=user_id, namespace=effective_namespace
             )
-            new_id = found_key or self._entity_row_key(moved, user_id, effective_namespace)
+            new_id = str(found_key or self._entity_row_key(moved, user_id, effective_namespace))
             move_modify, move_box = self._move_writer(reapply)
             kwargs = self._learning_kwargs(moved, user_id, agent_id, team_id, effective_namespace)
             kwargs.pop("content")

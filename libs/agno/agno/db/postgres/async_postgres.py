@@ -5515,7 +5515,7 @@ class AsyncPostgresDb(AsyncBaseDb):
                 updated = await sess.execute(
                     table.update().where(table.c.learning_id == new_id).values(content=merged, updated_at=current_time)
                 )
-                if updated.rowcount != 1:
+                if getattr(updated, "rowcount", None) != 1:
                     raise RuntimeError(f"learning {new_id} vanished while moving {old_id} onto it")
                 await sess.execute(table.delete().where(table.c.learning_id == old_id))
                 return merged
