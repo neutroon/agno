@@ -4155,16 +4155,6 @@ class EntityMemoryStore(LearningStore):
             return (real if len(real) <= 1 else None), had_real
         return ([row_id] if existed_key != row_id else []), False
 
-    def _own_type_reapply_entity(self, entity: EntityMemory, user_id: Optional[str], namespace: str) -> EntityMemory:
-        """A blank placeholder note for ``entity``, to build the change on as a first write."""
-        return self._minimal_entity(
-            entity=entity.name or entity.entity_id,
-            user_id=user_id,
-            agent_id=entity.agent_id,
-            team_id=entity.team_id,
-            namespace=namespace,
-        )
-
     def _follow_gone(
         self,
         db: Any,
@@ -4175,6 +4165,8 @@ class EntityMemoryStore(LearningStore):
         was_unknown: bool,
         user_id: Optional[str],
         namespace: str,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
     ) -> str:
         """The row a commit read is gone: merge into the row it became, or report it gone."""
         rows = (
@@ -4198,13 +4190,11 @@ class EntityMemoryStore(LearningStore):
         if intended and had_real and not keys:
             # A sibling made the placeholder a different type: this write is its own note, as it
             # would be had the runs gone one after the other.
-            out = reapply(self._own_type_reapply_entity(entity, user_id, namespace))
+            out = reapply(None)  # type: ignore[arg-type]
             new_key = self._entity_row_key(out, user_id, namespace) if out is not None else None
             if out is None or new_key is None:
                 return _FAILED
-            if db.create_learning(
-                id=new_key, **self._learning_kwargs(out, user_id, out.agent_id, out.team_id, namespace)
-            ):
+            if db.create_learning(id=new_key, **self._learning_kwargs(out, user_id, agent_id, team_id, namespace)):
                 return _SAVED
             modify, box = self._locked_writer(reapply, new_key, user_id, namespace)
             if db.modify_learning(id=new_key, modify=modify) is not None:
@@ -4221,6 +4211,8 @@ class EntityMemoryStore(LearningStore):
         was_unknown: bool,
         user_id: Optional[str],
         namespace: str,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
     ) -> str:
         """Async version of _follow_gone."""
         rows = (
@@ -4242,14 +4234,14 @@ class EntityMemoryStore(LearningStore):
             if await call("modify_learning", id=key, modify=modify) is not None:
                 return _UNCHANGED if box.get("entity") is None else _SAVED
         if intended and had_real and not keys:
-            out = reapply(self._own_type_reapply_entity(entity, user_id, namespace))
+            out = reapply(None)  # type: ignore[arg-type]
             new_key = self._entity_row_key(out, user_id, namespace) if out is not None else None
             if out is None or new_key is None:
                 return _FAILED
             if await call(
                 "create_learning",
                 id=new_key,
-                **self._learning_kwargs(out, user_id, out.agent_id, out.team_id, namespace),
+                **self._learning_kwargs(out, user_id, agent_id, team_id, namespace),
             ):
                 return _SAVED
             modify, box = self._locked_writer(reapply, new_key, user_id, namespace)
@@ -4313,7 +4305,7 @@ class EntityMemoryStore(LearningStore):
             stored = db.modify_learning(id=existed_key, modify=modify)
             if stored is None:
                 return self._follow_gone(
-                    db, entity, reapply, existed_key, row_id, unknown, user_id, effective_namespace
+                    db, entity, reapply, existed_key, row_id, unknown, user_id, effective_namespace, agent_id, team_id
                 )
             moved = box.get("moved")
             if moved is None:
@@ -4334,7 +4326,9 @@ class EntityMemoryStore(LearningStore):
             if move_box.get("aborted"):
                 return _UNCHANGED
             # The old row is gone: deleted, or upgraded by a sibling run.
-            return self._follow_gone(db, moved, reapply, existed_key, new_id, True, user_id, effective_namespace)
+            return self._follow_gone(
+                db, moved, reapply, existed_key, new_id, True, user_id, effective_namespace, agent_id, team_id
+            )
         except Exception as e:
             log_debug(f"EntityMemoryStore._commit_entity failed: {e}")
             return _FAILED
@@ -4384,7 +4378,7 @@ class EntityMemoryStore(LearningStore):
             stored = await call("modify_learning", id=existed_key, modify=modify)
             if stored is None:
                 return await self._afollow_gone(
-                    call, entity, reapply, existed_key, row_id, unknown, user_id, effective_namespace
+                    call, entity, reapply, existed_key, row_id, unknown, user_id, effective_namespace, agent_id, team_id
                 )
             moved = box.get("moved")
             if moved is None:
@@ -4405,7 +4399,7 @@ class EntityMemoryStore(LearningStore):
             if move_box.get("aborted"):
                 return _UNCHANGED
             return await self._afollow_gone(
-                call, moved, reapply, existed_key, new_id, True, user_id, effective_namespace
+                call, moved, reapply, existed_key, new_id, True, user_id, effective_namespace, agent_id, team_id
             )
         except Exception as e:
             log_debug(f"EntityMemoryStore._acommit_entity failed: {e}")
