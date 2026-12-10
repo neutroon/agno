@@ -626,7 +626,7 @@ class TestSiblingUpgradeBetweenResolveAndCommit:
         store.link_entities(entity="Dana", relation="buys_from", related_entity="Quay")
         db.before_move = lambda: other.remember_about(entity="Quay", entity_type="person", facts=["is a person"])
         message = store.remember_about(entity="Quay", entity_type="company", facts=["sells fish"])
-        assert message.startswith("Created") or "company/quay" in message, message
+        assert message.startswith("Created company/quay"), message
         assert self._rows(db, "quay") == ["company", "person"]
         assert _facts(store, "quay", "company") == ["sells fish"]
         assert _facts(store, "quay", "person") == ["is a person"]
@@ -637,7 +637,7 @@ class TestSiblingUpgradeBetweenResolveAndCommit:
         other.link_entities(entity="Dana", relation="buys_from", related_entity="Quay")
         db.before_move = lambda: other.remember_about(entity="Quay", entity_type="person", facts=["is a person"])
         message = await astore.aremember_about(entity="Quay", entity_type="company", facts=["sells fish"])
-        assert "Updated person/quay" not in message, message
+        assert message.startswith("Created company/quay"), message
         assert self._rows(db, "quay") == ["company", "person"]
         assert _facts(other, "quay", "company") == ["sells fish"]
         assert _facts(other, "quay", "person") == ["is a person"]

@@ -268,7 +268,7 @@ class TestSync:
         db.move_learning = sibling_upgrades_first
         message = store.remember_about(entity="Quay", entity_type="company", facts=["sells fish"])
         db.move_learning = real_move
-        assert "Updated person/quay" not in message, message
+        assert message.startswith("Created company/quay"), message
         rows = db.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="quay")
         assert sorted(r["entity_type"] for r in rows) == ["company", "person"]
         assert _live(store, "quay", "company") == ["sells fish"]
@@ -518,6 +518,6 @@ class TestAsync:
         adb.move_learning = sibling_upgrades_first
         message = await astore.aremember_about(entity="Quay", entity_type="company", facts=["sells fish"])
         adb.move_learning = real_move
-        assert "Updated person/quay" not in message, message
+        assert message.startswith("Created company/quay"), message
         rows = await adb.get_learnings(learning_type="entity_memory", namespace=namespace, entity_id="quay")
         assert sorted(r["entity_type"] for r in rows) == ["company", "person"]
