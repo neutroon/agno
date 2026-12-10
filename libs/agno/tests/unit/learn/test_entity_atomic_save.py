@@ -1,0 +1,275 @@
+"""Entity memory writes are atomic per note.
+
+A run reads a note, changes it and writes it back. These tests land another
+writer between the run's read and its write (the fake db runs a hook right
+before the run's create/modify call) and check that the run neither loses the
+other writer's fact nor brings back a note that was deleted meanwhile.
+"""
+
+import copy
+from typing import Any, Callable, Dict, List, Optional
+
+import pytest
+
+from agno.db.base import AsyncBaseDb
+from agno.learn.config import EntityMemoryConfig
+from agno.learn.stores.entity_memory import EntityMemoryStore
+
+from .test_entity_memory_store import RecordingLearningDb
+
+
+class LockingDb(RecordingLearningDb):
+    """Recording fake plus the atomic pair; ``before_write`` fires once, just before it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.before_write: Optional[Callable[[], None]] = None
+
+    # A real db hands back a fresh copy on every read; the base fake shares its row dicts, so an
+    # in-place change of a read copy would leak into the stored row.
+    def get_learning(self, **kwargs: Any) -> Any:
+        return copy.deepcopy(super().get_learning(**kwargs))
+
+    def get_learnings(self, **kwargs: Any) -> Any:
+        return copy.deepcopy(super().get_learnings(**kwargs))
+
+    def _fire(self) -> None:
+        hook, self.before_write = self.before_write, None
+        if hook is not None:
+            hook()
+
+    def create_learning(self, id: str, **kwargs: Any) -> bool:
+        self._fire()
+        if id in self.rows:
+            return False
+        self.upsert_learning(id, **kwargs)
+        return True
+
+    def modify_learning(self, id: str, modify: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> Any:
+        self._fire()
+        row = self.rows.get(id)
+        if row is None:
+            return None
+        updated = modify(copy.deepcopy(row["content"]))
+        if updated is not None:
+            row["content"] = updated
+        return row["content"]
+
+
+def _async_wrap(inner: LockingDb) -> AsyncBaseDb:
+    class FakeAsyncDb(AsyncBaseDb):
+        def __init__(self) -> None:
+            pass
+
+        async def get_learning(self, **kwargs: Any) -> Any:
+            return inner.get_learning(**kwargs)
+
+        async def get_learnings(self, **kwargs: Any) -> Any:
+            return inner.get_learnings(**kwargs)
+
+        async def upsert_learning(self, **kwargs: Any) -> None:
+            inner.upsert_learning(**kwargs)
+
+        async def delete_learning(self, id: str) -> bool:
+            return inner.delete_learning(id)
+
+        async def create_learning(self, **kwargs: Any) -> bool:
+            return inner.create_learning(**kwargs)
+
+        async def modify_learning(self, id: str, modify: Any) -> Any:
+            return inner.modify_learning(id, modify)
+
+    FakeAsyncDb.__abstractmethods__ = frozenset()  # type: ignore[attr-defined]
+    return FakeAsyncDb()
+
+
+@pytest.fixture
+def db() -> LockingDb:
+    return LockingDb()
+
+
+@pytest.fixture
+def other(db: LockingDb) -> EntityMemoryStore:
+    """The concurrent writer: another run on the same db."""
+    return EntityMemoryStore(config=EntityMemoryConfig(db=db))  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def store(db: LockingDb) -> EntityMemoryStore:
+    return EntityMemoryStore(config=EntityMemoryConfig(db=db))  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def astore(db: LockingDb) -> EntityMemoryStore:
+    return EntityMemoryStore(config=EntityMemoryConfig(db=_async_wrap(db)))
+
+
+def _facts(s: EntityMemoryStore, entity_id: str, entity_type: str = "project") -> List[str]:
+    entity = s.get(entity_id=entity_id, entity_type=entity_type)
+    assert entity is not None
+    return sorted(str(f["content"]) for f in entity.live_facts())
+
+
+def _delete_row(db: LockingDb, entity_id: str, entity_type: str = "project") -> None:
+    (row_id,) = [k for k, r in db.rows.items() if r["entity_id"] == entity_id and r["entity_type"] == entity_type]
+    db.delete_learning(row_id)
+
+
+class TestConcurrentSavesKeepBothFacts:
+    def test_remember_about(self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["base"])
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        store.remember_about(entity="radar", entity_type="project", facts=["from this run"])
+        assert _facts(store, "radar") == ["base", "from other run", "from this run"]
+
+    async def test_aremember_about(self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        await astore.aremember_about(entity="radar", entity_type="project", facts=["base"])
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        await astore.aremember_about(entity="radar", entity_type="project", facts=["from this run"])
+        assert _facts(other, "radar") == ["base", "from other run", "from this run"]
+
+    def test_same_fact_from_both_runs_is_stored_once(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["base"])
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["same fact"])
+        store.remember_about(entity="radar", entity_type="project", facts=["same fact"])
+        assert _facts(store, "radar") == ["base", "same fact"]
+
+    def test_link_entities(self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["base"])
+        store.remember_about(entity="sara", entity_type="person")
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        message = store.link_entities(entity="radar", relation="owned_by", related_entity="sara")
+        assert message.startswith("Linked")
+        radar = store.get(entity_id="radar", entity_type="project")
+        assert radar is not None
+        assert [r["entity_id"] for r in radar.relationships] == ["sara"]
+        assert _facts(store, "radar") == ["base", "from other run"]
+
+    async def test_alink_entities(self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        other.remember_about(entity="radar", entity_type="project", facts=["base"])
+        other.remember_about(entity="sara", entity_type="person")
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        assert (await astore.alink_entities(entity="radar", relation="owned_by", related_entity="sara")).startswith(
+            "Linked"
+        )
+        radar = other.get(entity_id="radar", entity_type="project")
+        assert radar is not None and len(radar.relationships) == 1
+        assert _facts(other, "radar") == ["base", "from other run"]
+
+    def test_forget_retires_on_the_fresh_copy(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["old plan", "keep me"])
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        assert "Retired fact" in store.forget(entity="radar", fact="old plan")
+        assert _facts(store, "radar") == ["from other run", "keep me"]
+
+    async def test_aforget(self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        other.remember_about(entity="radar", entity_type="project", facts=["old plan", "keep me"])
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        assert "Retired fact" in await astore.aforget(entity="radar", fact="old plan")
+        assert _facts(other, "radar") == ["from other run", "keep me"]
+
+
+class TestSaveAfterDeleteDoesNotResurrect:
+    def test_remember_about(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["base"])
+        db.before_write = lambda: _delete_row(db, "radar")
+        message = store.remember_about(entity="radar", entity_type="project", facts=["too late"])
+        assert "no longer exists" in message
+        assert db.rows == {}
+
+    async def test_aremember_about(self, db: LockingDb, astore: EntityMemoryStore) -> None:
+        await astore.aremember_about(entity="radar", entity_type="project", facts=["base"])
+        db.before_write = lambda: _delete_row(db, "radar")
+        message = await astore.aremember_about(entity="radar", entity_type="project", facts=["too late"])
+        assert "no longer exists" in message
+        assert db.rows == {}
+
+    def test_link_entities(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project")
+        store.remember_about(entity="sara", entity_type="person")
+        db.before_write = lambda: _delete_row(db, "radar")
+        message = store.link_entities(entity="radar", relation="owned_by", related_entity="sara")
+        assert "no longer exists" in message
+        assert [r["entity_id"] for r in db.rows.values()] == ["sara"]
+
+    async def test_alink_entities(self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        other.remember_about(entity="radar", entity_type="project")
+        other.remember_about(entity="sara", entity_type="person")
+        db.before_write = lambda: _delete_row(db, "radar")
+        message = await astore.alink_entities(entity="radar", relation="owned_by", related_entity="sara")
+        assert "no longer exists" in message
+        assert [r["entity_id"] for r in db.rows.values()] == ["sara"]
+
+    def test_forget(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["old plan"])
+        db.before_write = lambda: _delete_row(db, "radar")
+        assert "no longer exists" in store.forget(entity="radar", fact="old plan")
+        assert db.rows == {}
+
+    async def test_aforget(self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        other.remember_about(entity="radar", entity_type="project", facts=["old plan"])
+        db.before_write = lambda: _delete_row(db, "radar")
+        assert "no longer exists" in await astore.aforget(entity="radar")
+        assert db.rows == {}
+
+    def test_a_later_run_may_create_the_note_again(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="radar", entity_type="project", facts=["base"])
+        _delete_row(db, "radar")
+        assert "no longer exists" not in store.remember_about(entity="radar", entity_type="project", facts=["fresh"])
+        assert _facts(store, "radar") == ["fresh"]
+
+    def test_the_old_row_is_not_resurrected_by_a_type_upgrade(self, db: LockingDb, store: EntityMemoryStore) -> None:
+        store.link_entities(entity="radar", relation="uses", related_entity="rust")
+        db.before_write = lambda: _delete_row(db, "rust", "unknown")
+        assert "no longer exists" in store.remember_about(entity="rust", entity_type="language", facts=["fast"])
+        assert all(r["entity_id"] != "rust" for r in db.rows.values())
+
+
+class TestNewNoteRace:
+    def test_remember_about_merges_into_the_note_created_meanwhile(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        message = store.remember_about(entity="radar", entity_type="project", facts=["from this run"])
+        assert message.startswith("Updated") or "radar" in message
+        assert len(db.rows) == 1
+        assert _facts(store, "radar") == ["from other run", "from this run"]
+
+    async def test_aremember_about(self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore) -> None:
+        db.before_write = lambda: other.remember_about(entity="radar", entity_type="project", facts=["from other run"])
+        await astore.aremember_about(entity="radar", entity_type="project", facts=["from this run"])
+        assert len(db.rows) == 1
+        assert _facts(other, "radar") == ["from other run", "from this run"]
+
+    def test_link_merges_into_an_end_created_meanwhile(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        db.before_write = lambda: other.link_entities(entity="radar", relation="uses", related_entity="go")
+        assert store.link_entities(entity="radar", relation="uses", related_entity="rust").startswith("Linked")
+        radar = store.get(entity_id="radar", entity_type="unknown")
+        assert radar is not None
+        assert sorted(r["entity_id"] for r in radar.relationships) == ["go", "rust"]
+
+
+class TestDbsWithoutTheAtomicPairKeepWorking:
+    def test_plain_db_still_saves(self) -> None:
+        plain = RecordingLearningDb()
+        store = EntityMemoryStore(config=EntityMemoryConfig(db=plain))  # type: ignore[arg-type]
+        store.remember_about(entity="radar", entity_type="project", facts=["a"])
+        store.remember_about(entity="radar", entity_type="project", facts=["b"])
+        assert _facts(store, "radar") == ["a", "b"]
+
+    def test_db_that_raises_not_implemented_falls_back(self, db: LockingDb) -> None:
+        def unsupported(*args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        db.create_learning = unsupported  # type: ignore[method-assign]
+        db.modify_learning = unsupported  # type: ignore[method-assign]
+        store = EntityMemoryStore(config=EntityMemoryConfig(db=db))  # type: ignore[arg-type]
+        store.remember_about(entity="radar", entity_type="project", facts=["a"])
+        store.remember_about(entity="radar", entity_type="project", facts=["b"])
+        assert _facts(store, "radar") == ["a", "b"]

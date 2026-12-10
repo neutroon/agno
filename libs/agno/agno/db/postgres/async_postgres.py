@@ -5345,6 +5345,90 @@ class AsyncPostgresDb(AsyncBaseDb):
             log_error(f"Error updating learning: {e}")
             raise e
 
+    async def create_learning(
+        self,
+        id: str,
+        learning_type: str,
+        content: Dict[str, Any],
+        user_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        namespace: Optional[str] = None,
+        entity_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Insert a learning record only if no row with this id exists (INSERT ... ON CONFLICT DO NOTHING).
+
+        Returns:
+            True if the row was created, False if a row with this id already exists.
+        """
+        try:
+            table = await self._get_table(table_type="learnings", create_table_if_not_found=True)
+            if table is None:
+                return False
+
+            current_time = int(time.time())
+
+            async with self.async_session_factory() as sess, sess.begin():
+                stmt = postgresql.insert(table).values(
+                    learning_id=id,
+                    learning_type=learning_type,
+                    namespace=namespace,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    team_id=team_id,
+                    session_id=session_id,
+                    entity_id=entity_id,
+                    entity_type=entity_type,
+                    content=content,
+                    metadata=metadata,
+                    created_at=current_time,
+                    updated_at=current_time,
+                )
+                # RETURNING tells an insert from a conflict; rowcount is not reliable for DO NOTHING.
+                insert_stmt = stmt.on_conflict_do_nothing(index_elements=["learning_id"]).returning(table.c.learning_id)
+                result = await sess.execute(insert_stmt)
+                return result.fetchone() is not None
+
+        except Exception as e:
+            log_error(f"Error creating learning: {e}")
+            raise e
+
+    async def modify_learning(
+        self,
+        id: str,
+        modify: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Read one learning row under ``SELECT ... FOR UPDATE``, apply ``modify`` and write it back.
+
+        The row lock is held from the read until the transaction commits, so concurrent callers
+        apply their changes one after the other. Never inserts: returns None if the row is gone.
+        """
+        try:
+            table = await self._get_table(table_type="learnings")
+            if table is None:
+                return None
+
+            async with self.async_session_factory() as sess, sess.begin():
+                result = await sess.execute(select(table.c.content).where(table.c.learning_id == id).with_for_update())
+                row = result.fetchone()
+                if row is None:
+                    return None
+                current = row[0]
+                updated = modify(current)
+                if updated is None:
+                    return current
+                await sess.execute(
+                    table.update().where(table.c.learning_id == id).values(content=updated, updated_at=int(time.time()))
+                )
+                return updated
+
+        except Exception as e:
+            log_error(f"Error modifying learning: {e}")
+            raise e
+
     async def delete_user_learnings(self, user_id: str, learning_type: Optional[str] = None) -> int:
         try:
             table = await self._get_table(table_type="learnings")
