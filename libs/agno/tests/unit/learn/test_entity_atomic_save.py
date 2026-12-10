@@ -552,3 +552,97 @@ class TestForgetReportsOnlyWhatWasSaved:
         message = await astore.aforget(entity="radar", fact="old plan")
         assert "Retired fact" not in message
         assert astore.entity_updated is False
+
+
+class TestSiblingUpgradeBetweenResolveAndCommit:
+    """An "unknown" note that a sibling run upgrades is not a deleted note."""
+
+    def _rows(self, db: LockingDb, entity_id: str) -> List[str]:
+        return sorted(r["entity_type"] for r in db.rows.values() if r["entity_id"] == entity_id)
+
+    def test_link_records_the_edge_with_the_real_far_type(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.link_entities(entity="Alice", relation="knows", related_entity="Harbor")
+        db.before_write = lambda: other.remember_about(entity="Harbor", entity_type="company", facts=["ships boats"])
+        message = store.link_entities(entity="Bob", relation="works_at", related_entity="Harbor")
+        assert message.startswith("Linked"), message
+        assert self._rows(db, "harbor") == ["company"]
+        bob = store.get(entity_id="bob", entity_type="unknown")
+        assert bob is not None
+        assert [(r["entity_id"], r["entity_type"]) for r in bob.relationships] == [("harbor", "company")]
+        harbor = store.get(entity_id="harbor", entity_type="company")
+        assert harbor is not None
+        assert sorted(r["entity_id"] for r in harbor.relationships) == ["alice", "bob"]
+        assert _facts(store, "harbor", "company") == ["ships boats"]
+
+    async def test_alink_records_the_edge_with_the_real_far_type(
+        self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        other.link_entities(entity="Alice", relation="knows", related_entity="Harbor")
+        db.before_write = lambda: other.remember_about(entity="Harbor", entity_type="company", facts=["ships boats"])
+        message = await astore.alink_entities(entity="Bob", relation="works_at", related_entity="Harbor")
+        assert message.startswith("Linked"), message
+        assert self._rows(db, "harbor") == ["company"]
+        bob = other.get(entity_id="bob", entity_type="unknown")
+        assert bob is not None and [r["entity_type"] for r in bob.relationships] == ["company"]
+
+    def test_forget_racing_an_upgrade_succeeds(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.link_entities(entity="Alice", relation="uses", related_entity="Dock")
+        store.remember_about(entity="Dock", entity_type="place", facts=["x"])
+        # a second unknown placeholder cycle: link again so a fresh unknown dock exists
+        _delete_row(db, "dock", "place")
+        store.link_entities(entity="Alice", relation="uses", related_entity="Dock")
+        db.before_write = lambda: other.remember_about(entity="Dock", entity_type="place", facts=["y"])
+        message = store.forget(entity="Dock")
+        assert "no longer exists" not in message, message
+        assert self._rows(db, "dock") == ["place"]
+
+    async def test_aforget_racing_an_upgrade_succeeds(
+        self, db: LockingDb, astore: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        other.link_entities(entity="Alice", relation="uses", related_entity="Dock")
+        db.before_write = lambda: other.remember_about(entity="Dock", entity_type="place", facts=["y"])
+        message = await astore.aforget(entity="Dock")
+        assert "no longer exists" not in message, message
+        assert self._rows(db, "dock") == ["place"]
+
+    def test_the_loser_of_two_concurrent_upgrades_merges_into_the_winner(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.link_entities(entity="radar", relation="uses", related_entity="rust")
+        db.before_move = lambda: other.remember_about(entity="rust", entity_type="tool", facts=["from winner"])
+        message = store.remember_about(entity="rust", entity_type="language", facts=["from loser"])
+        assert "no longer exists" not in message, message
+        assert self._rows(db, "rust") == ["tool"]
+        assert _facts(store, "rust", "tool") == ["from loser", "from winner"]
+
+    def test_several_real_rows_are_reported_not_called_deleted(
+        self, db: LockingDb, store: EntityMemoryStore, other: EntityMemoryStore
+    ) -> None:
+        store.link_entities(entity="radar", relation="uses", related_entity="rust")
+
+        def two_upgrades() -> None:
+            other.remember_about(entity="rust", entity_type="tool", facts=["a"])
+            other.remember_about(entity="rust", entity_type="language", facts=["b"])
+
+        db.before_move = two_upgrades
+        message = store.remember_about(entity="rust", entity_type="language", facts=["c"])
+        assert self._rows(db, "rust") == ["language", "tool"]
+        assert "more than one type" in message, message
+
+    def test_retype_only_touches_unknown_edges(self, store: EntityMemoryStore) -> None:
+        store.remember_about(entity="Harbor", entity_type="company")
+        store.remember_about(entity="Harbor", entity_type="project")
+        far = store.get(entity_id="harbor", entity_type="project")
+        company = store.get(entity_id="harbor", entity_type="company")
+        assert far is not None and company is not None
+        far.add_relationship("harbor", "same_as", entity_type="project")
+        far.add_relationship("harbor", "maybe", entity_type="unknown")
+        assert store._retype_edges(far, company) is True
+        assert sorted((r["relation"], r["entity_type"]) for r in far.relationships) == [
+            ("maybe", "company"),
+            ("same_as", "project"),
+        ]

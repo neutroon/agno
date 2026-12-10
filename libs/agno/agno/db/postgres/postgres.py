@@ -8205,20 +8205,31 @@ class PostgresDb(BaseDb):
                     .on_conflict_do_nothing(index_elements=["learning_id"])
                     .returning(table.c.learning_id)
                 )
-                inserted = (sess.execute(insert_stmt)).fetchone() is not None
-                new_result = sess.execute(
-                    select(table.c.content).where(table.c.learning_id == new_id).with_for_update()
-                )
-                new_row = new_result.fetchone()
-                new_content = None if inserted or new_row is None else new_row[0]
+                # A row that conflicted can be deleted by another transaction before it is locked
+                # below; insert again then, a bounded number of times.
+                inserted = False
+                new_row = None
+                for _attempt in range(3):
+                    inserted = (sess.execute(insert_stmt)).fetchone() is not None
+                    new_result = sess.execute(
+                        select(table.c.content).where(table.c.learning_id == new_id).with_for_update()
+                    )
+                    new_row = new_result.fetchone()
+                    if new_row is not None:
+                        break
+                if new_row is None:
+                    raise RuntimeError(f"could not lock learning {new_id} to move {old_id} onto it")
+                new_content = None if inserted else new_row[0]
 
                 merged = modify(old_content, new_content)
                 if merged is None:
                     # Abort: roll back (undoes the placeholder insert), change nothing.
                     raise _MoveAborted()
-                sess.execute(
+                updated = sess.execute(
                     table.update().where(table.c.learning_id == new_id).values(content=merged, updated_at=current_time)
                 )
+                if updated.rowcount != 1:
+                    raise RuntimeError(f"learning {new_id} vanished while moving {old_id} onto it")
                 sess.execute(table.delete().where(table.c.learning_id == old_id))
                 return merged
 

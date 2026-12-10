@@ -166,6 +166,8 @@ _UNKNOWN_ENTITY_TYPE = "unknown"
 # Outcomes of an atomic entity write (see EntityMemoryStore._commit_entity).
 _SAVED = "saved"
 _GONE = "gone"
+# The unknown-typed note the run read was upgraded to more than one real type meanwhile.
+_AMBIGUOUS = "ambiguous"
 # The row was read and locked but the change needed nothing written (reapply returned None).
 _UNCHANGED = "unchanged"
 _FAILED = "failed"
@@ -1166,14 +1168,15 @@ class EntityMemoryStore(LearningStore):
         status = self._commit_entity(
             entity=entity_obj,
             existed_key=existed_key,
+            was_unknown=bool(state["stale_row_key"]),
             reapply=build,
             user_id=user_id,
             agent_id=agent_id,
             team_id=team_id,
             namespace=effective_namespace,
         )
-        if status == _GONE:
-            return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}")
+        if status in (_GONE, _AMBIGUOUS):
+            return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}", status)
         entity_obj = state["entity"]
         if status != _SAVED:
             return f"Failed to record on {entity_obj.entity_type}/{entity_obj.entity_id}."
@@ -1316,14 +1319,15 @@ class EntityMemoryStore(LearningStore):
             status = await self._acommit_entity(
                 entity=entity_obj,
                 existed_key=existed_key,
+                was_unknown=bool(state["stale_row_key"]),
                 reapply=build,
                 user_id=user_id,
                 agent_id=agent_id,
                 team_id=team_id,
                 namespace=effective_namespace,
             )
-        if status == _GONE:
-            return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}")
+        if status in (_GONE, _AMBIGUOUS):
+            return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}", status)
         entity_obj = state["entity"]
         if status != _SAVED:
             return f"Failed to record on {entity_obj.entity_type}/{entity_obj.entity_id}."
@@ -1646,13 +1650,16 @@ class EntityMemoryStore(LearningStore):
 
     @staticmethod
     def _retype_edges(far: EntityMemory, entity_obj: EntityMemory) -> bool:
-        """Point the far end's edges to entity_obj at its current type. True if any changed."""
+        """Point the far end's "unknown"-typed edges to entity_obj at its real type. True if any changed."""
         changed = False
         for far_rel in getattr(far, "relationships", None) or []:
             if (
                 isinstance(far_rel, dict)
                 and far_rel.get("entity_id") == entity_obj.entity_id
-                and far_rel.get("entity_type") != entity_obj.entity_type
+                # Only the placeholder type is stale; project/Harbor and company/Harbor
+                # share a slug and are different things.
+                and far_rel.get("entity_type") == _UNKNOWN_ENTITY_TYPE
+                and entity_obj.entity_type != _UNKNOWN_ENTITY_TYPE
             ):
                 far_rel["entity_type"] = entity_obj.entity_type
                 changed = True
@@ -1872,7 +1879,8 @@ class EntityMemoryStore(LearningStore):
             return f"Cannot link {source.entity_type}/{source.entity_id} to itself; nothing was recorded."
 
         # Each end is committed on its own row, with the edge re-added to a fresh copy.
-        first_box: Dict[str, Any] = {}
+        boxes: List[Dict[str, Any]] = [{}, {}]
+        first_box = boxes[0]
         for index, (near, near_key, far, direction) in enumerate(
             (
                 (source, source_key, target, "outgoing"),
@@ -1884,13 +1892,13 @@ class EntityMemoryStore(LearningStore):
             status = self._commit_entity(
                 entity=near,
                 existed_key=near_key,
-                reapply=self._edge_reapply(far, relation, direction, first_box if index == 0 else None),
+                reapply=self._edge_reapply(far, relation, direction, boxes[index]),
                 user_id=user_id,
                 agent_id=agent_id,
                 team_id=team_id,
                 namespace=effective_namespace,
             )
-            if status == _GONE:
+            if status in (_GONE, _AMBIGUOUS):
                 if index == 1:
                     return self._unwind_first_end(
                         first=source,
@@ -1904,9 +1912,23 @@ class EntityMemoryStore(LearningStore):
                         team_id=team_id,
                         namespace=effective_namespace,
                     )
-                return self._gone_message(label)
+                return self._gone_message(label, status)
             if status != _SAVED:
                 return "Failed to record the link."
+
+        # An end that a sibling run upgraded from "unknown" between resolve and commit was written
+        # as its real row; the edge on the other end still carries the type read earlier. Retype it.
+        for box, snapshot in zip(boxes, (source, target)):
+            fresh = box.get("fresh")
+            if fresh is not None and fresh.entity_type != snapshot.entity_type:
+                self._repair_far_edge_types(
+                    entity_obj=fresh,
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    team_id=team_id,
+                    namespace=effective_namespace,
+                )
+                snapshot.entity_type = fresh.entity_type
 
         self.entity_updated = True
         return self._link_message(source=source, relation=relation, target=target)
@@ -1963,7 +1985,8 @@ class EntityMemoryStore(LearningStore):
             if source.entity_id == target.entity_id and source.entity_type == target.entity_type:
                 return f"Cannot link {source.entity_type}/{source.entity_id} to itself; nothing was recorded."
 
-            first_box: Dict[str, Any] = {}
+            boxes: List[Dict[str, Any]] = [{}, {}]
+            first_box = boxes[0]
             for index, (near, near_key, far, direction) in enumerate(
                 (
                     (source, source_key, target, "outgoing"),
@@ -1975,13 +1998,13 @@ class EntityMemoryStore(LearningStore):
                 status = await self._acommit_entity(
                     entity=near,
                     existed_key=near_key,
-                    reapply=self._edge_reapply(far, relation, direction, first_box if index == 0 else None),
+                    reapply=self._edge_reapply(far, relation, direction, boxes[index]),
                     user_id=user_id,
                     agent_id=agent_id,
                     team_id=team_id,
                     namespace=effective_namespace,
                 )
-                if status == _GONE:
+                if status in (_GONE, _AMBIGUOUS):
                     if index == 1:
                         return await self._aunwind_first_end(
                             first=source,
@@ -1995,9 +2018,21 @@ class EntityMemoryStore(LearningStore):
                             team_id=team_id,
                             namespace=effective_namespace,
                         )
-                    return self._gone_message(label)
+                    return self._gone_message(label, status)
                 if status != _SAVED:
                     return "Failed to record the link."
+
+            for box, snapshot in zip(boxes, (source, target)):
+                fresh = box.get("fresh")
+                if fresh is not None and fresh.entity_type != snapshot.entity_type:
+                    await self._arepair_far_edge_types(
+                        entity_obj=fresh,
+                        user_id=user_id,
+                        agent_id=agent_id,
+                        team_id=team_id,
+                        namespace=effective_namespace,
+                    )
+                    snapshot.entity_type = fresh.entity_type
 
         self.entity_updated = True
         return self._link_message(source=source, relation=relation, target=target)
@@ -2035,6 +2070,7 @@ class EntityMemoryStore(LearningStore):
         def reapply(fresh: EntityMemory) -> EntityMemory:
             if box is not None:
                 box["added"] = not self._has_edge(fresh, far_id, far_type, relation, direction)
+                box["fresh"] = fresh
             return self._add_edge(fresh, far_id, far_type, relation, direction)
 
         return reapply
@@ -2416,8 +2452,8 @@ class EntityMemoryStore(LearningStore):
                 team_id=team_id,
                 namespace=effective_namespace,
             )
-            if status == _GONE:
-                return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}")
+            if status in (_GONE, _AMBIGUOUS):
+                return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}", status)
             if status == _UNCHANGED:
                 # The fresh copy needed no change (someone else already made it): nothing was saved.
                 return str(state["result"])
@@ -2479,8 +2515,8 @@ class EntityMemoryStore(LearningStore):
                     team_id=team_id,
                     namespace=effective_namespace,
                 )
-                if status == _GONE:
-                    return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}")
+                if status in (_GONE, _AMBIGUOUS):
+                    return self._gone_message(f"{entity_obj.entity_type}/{entity_obj.entity_id}", status)
                 if status == _UNCHANGED:
                     return str(state["result"])
                 if status != _SAVED:
@@ -3924,7 +3960,12 @@ class EntityMemoryStore(LearningStore):
         return self._build_entity_db_id(entity.entity_id, entity.entity_type, namespace, user_id=user_id)
 
     @staticmethod
-    def _gone_message(label: str) -> str:
+    def _gone_message(label: str, status: str = _GONE) -> str:
+        if status == _AMBIGUOUS:
+            return (
+                f"{label} was given more than one type meanwhile; nothing was recorded. "
+                "Call the tool again with the entity_type you mean."
+            )
         return f"{label} no longer exists (it was deleted meanwhile); nothing was recorded."
 
     def _learning_kwargs(
@@ -4079,6 +4120,84 @@ class EntityMemoryStore(LearningStore):
         into.updated_at = _utc_now_iso()
         return into
 
+    def _upgrade_targets(
+        self,
+        rows: List[Dict[str, Any]],
+        existed_key: Optional[str],
+        row_id: str,
+        was_unknown: bool,
+        user_id: Optional[str],
+        namespace: str,
+    ) -> Optional[List[str]]:
+        """Row ids to merge a change into when the row read is gone; None when several qualify.
+
+        A placeholder ("unknown") note that is gone may have been upgraded by a sibling run: the
+        single real-typed row left for its entity_id is where the change belongs. Any other
+        gone note was deleted. A row stored under a foreign id may have been replaced by the
+        computed key's row.
+        """
+        if was_unknown:
+            real: List[str] = []
+            for row in rows:
+                parsed = self.schema.from_dict(row.get("content"))
+                key = self._row_key_of(row, parsed, user_id, namespace) if parsed is not None else None
+                if parsed is not None and key and key != existed_key and parsed.entity_type != _UNKNOWN_ENTITY_TYPE:
+                    real.append(key)
+            return real if len(real) <= 1 else None
+        return [row_id] if existed_key != row_id else []
+
+    def _follow_gone(
+        self,
+        db: Any,
+        entity: EntityMemory,
+        reapply: Callable[[EntityMemory], Optional[EntityMemory]],
+        existed_key: Optional[str],
+        row_id: str,
+        was_unknown: bool,
+        user_id: Optional[str],
+        namespace: str,
+    ) -> str:
+        """The row a commit read is gone: merge into the row it became, or report it gone."""
+        rows = (
+            self._get_rows_by_entity_id(entity_id=entity.entity_id, user_id=user_id, namespace=namespace)
+            if was_unknown
+            else []
+        )
+        keys = self._upgrade_targets(rows, existed_key, row_id, was_unknown, user_id, namespace)
+        if keys is None:
+            return _AMBIGUOUS
+        for key in keys:
+            modify, box = self._locked_writer(reapply, key, user_id, namespace)
+            if db.modify_learning(id=key, modify=modify) is not None:
+                return _UNCHANGED if box.get("entity") is None else _SAVED
+        return _GONE
+
+    async def _afollow_gone(
+        self,
+        call: Callable[..., Any],
+        entity: EntityMemory,
+        reapply: Callable[[EntityMemory], Optional[EntityMemory]],
+        existed_key: Optional[str],
+        row_id: str,
+        was_unknown: bool,
+        user_id: Optional[str],
+        namespace: str,
+    ) -> str:
+        """Async version of _follow_gone."""
+        rows = (
+            await self._aget_rows_by_entity_id(entity_id=entity.entity_id, user_id=user_id, namespace=namespace)
+            if was_unknown
+            else []
+        )
+        keys = self._upgrade_targets(rows, existed_key, row_id, was_unknown, user_id, namespace)
+        if keys is None:
+            return _AMBIGUOUS
+        for key in keys:
+            modify, box = self._locked_writer(reapply, key, user_id, namespace)
+            if await call("modify_learning", id=key, modify=modify) is not None:
+                return _UNCHANGED if box.get("entity") is None else _SAVED
+        return _GONE
+
     def _commit_entity(
         self,
         entity: EntityMemory,
@@ -4088,6 +4207,7 @@ class EntityMemoryStore(LearningStore):
         agent_id: Optional[str] = None,
         team_id: Optional[str] = None,
         namespace: Optional[str] = None,
+        was_unknown: Optional[bool] = None,
     ) -> str:
         """Write an entity without losing a concurrent change or resurrecting a deleted row.
 
@@ -4099,10 +4219,14 @@ class EntityMemoryStore(LearningStore):
             reapply: Applies the same change to a fresh copy of the row and returns the
                 entity to write, or None when there is nothing to write. It runs under
                 the row lock and must not touch the database.
+            was_unknown: Whether the row read held an "unknown"-typed placeholder (default: the
+                entity's own type is "unknown"). If that row is gone, the change is merged into
+                the one real-typed row a sibling run upgraded it to.
 
         Returns:
             _SAVED, _UNCHANGED (reapply found nothing to write), _GONE (the row existed when
-            read and has been deleted since; nothing was written) or _FAILED.
+            read and has been deleted since; nothing was written), _AMBIGUOUS (the placeholder
+            was upgraded to several types; nothing was written) or _FAILED.
         """
         db = self._sync_db()
         if db is None:
@@ -4115,6 +4239,7 @@ class EntityMemoryStore(LearningStore):
         if not self._atomic_supported(db):
             # This db cannot lock: previous behaviour, last writer wins.
             return _SAVED if self._save_entity(entity, user_id, agent_id, team_id, effective_namespace) else _FAILED
+        unknown = entity.entity_type == _UNKNOWN_ENTITY_TYPE if was_unknown is None else was_unknown
         try:
             if existed_key is None:
                 if not entity.to_dict():
@@ -4128,21 +4253,19 @@ class EntityMemoryStore(LearningStore):
             modify, box = self._locked_writer(reapply, existed_key, user_id, effective_namespace)
             stored = db.modify_learning(id=existed_key, modify=modify)
             if stored is None:
-                if existed_key == row_id:
-                    return _GONE
-                # The row read is gone. When the note now lives at the key this entity belongs
-                # at (a sibling run upgraded it from "unknown"), merge into that row; otherwise
-                # it was deleted and stays deleted.
-                modify2, box2 = self._locked_writer(reapply, row_id, user_id, effective_namespace)
-                if db.modify_learning(id=row_id, modify=modify2) is None:
-                    return _GONE
-                return _UNCHANGED if box2.get("entity") is None else _SAVED
+                return self._follow_gone(
+                    db, entity, reapply, existed_key, row_id, unknown, user_id, effective_namespace
+                )
             moved = box.get("moved")
             if moved is None:
                 return _UNCHANGED if box.get("entity") is None else _SAVED
             if not self._can_move(db):
                 return _SAVED if self._save_entity(moved, user_id, agent_id, team_id, effective_namespace) else _FAILED
-            new_id = self._entity_row_key(moved, user_id, effective_namespace)
+            # A real-typed row may already exist under an id this store would not compute.
+            _, found_key = self._get_with_key(
+                entity_id=moved.entity_id, entity_type=moved.entity_type, user_id=user_id, namespace=effective_namespace
+            )
+            new_id = found_key or self._entity_row_key(moved, user_id, effective_namespace)
             move_modify, move_box = self._move_writer(reapply)
             kwargs = self._learning_kwargs(moved, user_id, agent_id, team_id, effective_namespace)
             kwargs.pop("content")
@@ -4151,12 +4274,8 @@ class EntityMemoryStore(LearningStore):
                 return _SAVED
             if move_box.get("aborted"):
                 return _UNCHANGED
-            # The old row is gone: deleted, or upgraded by a sibling run. Merge into the new
-            # row when it exists; otherwise the note was deleted and stays deleted.
-            modify2, box2 = self._locked_writer(reapply, str(new_id), user_id, effective_namespace)
-            if db.modify_learning(id=str(new_id), modify=modify2) is None:
-                return _GONE
-            return _UNCHANGED if box2.get("entity") is None else _SAVED
+            # The old row is gone: deleted, or upgraded by a sibling run.
+            return self._follow_gone(db, moved, reapply, existed_key, new_id, True, user_id, effective_namespace)
         except Exception as e:
             log_debug(f"EntityMemoryStore._commit_entity failed: {e}")
             return _FAILED
@@ -4170,6 +4289,7 @@ class EntityMemoryStore(LearningStore):
         agent_id: Optional[str] = None,
         team_id: Optional[str] = None,
         namespace: Optional[str] = None,
+        was_unknown: Optional[bool] = None,
     ) -> str:
         """Async version of _commit_entity."""
         import inspect
@@ -4189,6 +4309,7 @@ class EntityMemoryStore(LearningStore):
         if not self._atomic_supported(self.db):
             saved = await self._asave_entity(entity, user_id, agent_id, team_id, effective_namespace)
             return _SAVED if saved else _FAILED
+        unknown = entity.entity_type == _UNKNOWN_ENTITY_TYPE if was_unknown is None else was_unknown
         try:
             if existed_key is None:
                 if not entity.to_dict():
@@ -4203,19 +4324,19 @@ class EntityMemoryStore(LearningStore):
             modify, box = self._locked_writer(reapply, existed_key, user_id, effective_namespace)
             stored = await call("modify_learning", id=existed_key, modify=modify)
             if stored is None:
-                if existed_key == row_id:
-                    return _GONE
-                modify2, box2 = self._locked_writer(reapply, row_id, user_id, effective_namespace)
-                if await call("modify_learning", id=row_id, modify=modify2) is None:
-                    return _GONE
-                return _UNCHANGED if box2.get("entity") is None else _SAVED
+                return await self._afollow_gone(
+                    call, entity, reapply, existed_key, row_id, unknown, user_id, effective_namespace
+                )
             moved = box.get("moved")
             if moved is None:
                 return _UNCHANGED if box.get("entity") is None else _SAVED
             if not self._can_move(self.db):
                 saved = await self._asave_entity(moved, user_id, agent_id, team_id, effective_namespace)
                 return _SAVED if saved else _FAILED
-            new_id = self._entity_row_key(moved, user_id, effective_namespace)
+            _, found_key = await self._aget_with_key(
+                entity_id=moved.entity_id, entity_type=moved.entity_type, user_id=user_id, namespace=effective_namespace
+            )
+            new_id = found_key or self._entity_row_key(moved, user_id, effective_namespace)
             move_modify, move_box = self._move_writer(reapply)
             kwargs = self._learning_kwargs(moved, user_id, agent_id, team_id, effective_namespace)
             kwargs.pop("content")
@@ -4224,10 +4345,9 @@ class EntityMemoryStore(LearningStore):
                 return _SAVED
             if move_box.get("aborted"):
                 return _UNCHANGED
-            modify2, box2 = self._locked_writer(reapply, str(new_id), user_id, effective_namespace)
-            if await call("modify_learning", id=str(new_id), modify=modify2) is None:
-                return _GONE
-            return _UNCHANGED if box2.get("entity") is None else _SAVED
+            return await self._afollow_gone(
+                call, moved, reapply, existed_key, new_id, True, user_id, effective_namespace
+            )
         except Exception as e:
             log_debug(f"EntityMemoryStore._acommit_entity failed: {e}")
             return _FAILED
