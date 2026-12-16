@@ -95,6 +95,10 @@ class Message(BaseModel):
     # Citations received from the model
     citations: Optional[Citations] = None
 
+    # The model that produced an assistant message: with fallbacks, not always the run's model
+    model: Optional[str] = None
+    model_provider: Optional[str] = None
+
     # --- Data not sent to the Model API ---
     # The reasoning content from the model
     reasoning_content: Optional[str] = None
@@ -324,6 +328,8 @@ class Message(BaseModel):
             "tool_calls": self.tool_calls,
             "redacted_reasoning_content": self.redacted_reasoning_content,
             "provider_data": self.provider_data,
+            "model": self.model,
+            "model_provider": self.model_provider,
             "checkpoint_status": self.checkpoint_status,
             "checkpoint_created_at": self.checkpoint_created_at,
         }
