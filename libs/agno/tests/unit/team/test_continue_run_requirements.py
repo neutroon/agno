@@ -870,6 +870,7 @@ class TestContinueRunApprovalResolution:
             patch("agno.team._storage._load_session_state", return_value={}),
             patch("agno.team._run_options.resolve_run_options", return_value=opts),
             patch("agno.team._response.get_response_format", return_value=None),
+            patch("agno.team._tools._resolve_callable_resources"),
             patch("agno.team._tools._determine_tools_for_model", return_value=[]),
             patch("agno.team._run._get_continue_run_messages", return_value=MagicMock(messages=[])),
             patch("agno.team._run._handle_team_tool_call_updates"),
@@ -927,6 +928,7 @@ class TestContinueRunApprovalResolution:
                 patch("agno.team._init._disconnect_connectable_tools"),
                 patch("agno.team._init._disconnect_mcp_tools", new=AsyncMock()),
                 patch("agno.team._tools._check_and_refresh_mcp_tools", new=AsyncMock()),
+                patch("agno.team._tools._aresolve_callable_resources", new=AsyncMock()),
                 patch("agno.team._tools._aget_learning_tools", new=AsyncMock(return_value=[])),
                 patch("agno.team._tools._determine_tools_for_model", return_value=[]),
                 patch("agno.team._run._get_continue_run_messages", return_value=MagicMock(messages=[])),
@@ -986,6 +988,7 @@ class TestContinueRunApprovalResolution:
                 patch("agno.team._run.acleanup_run", new=AsyncMock()),
                 patch("agno.team._init._disconnect_connectable_tools"),
                 patch("agno.team._init._disconnect_mcp_tools", new=AsyncMock()),
+                patch("agno.team._tools._aresolve_callable_resources", new=AsyncMock()),
                 patch(
                     "agno.run.approval.acheck_and_apply_approval_resolution",
                     new=AsyncMock(),

@@ -7738,6 +7738,13 @@ def continue_run_dispatch(
     if run_context.dependencies is not None:
         _resolve_run_dependencies(team, run_context=run_context)
 
+    # Resolve callable factories (tools, knowledge, members) before requirements are routed to members
+    from agno.team._tools import _resolve_callable_resources
+
+    _resolve_callable_resources(team, run_context=run_context)
+    # Once per continue: requirements and the leader's delegations then reach the same member instances
+    run_context.callables_resolved_run_id = run_context.run_id
+
     # Resolve run_response from run_id if needed
     if run_response is None and run_id is not None:
         runs = team_session.runs or []
@@ -9634,6 +9641,11 @@ async def _acontinue_run(
                     run_context, run_response=run_response, run_id=run_id, session=team_session
                 )
 
+                # Resolve callable factories (tools, knowledge, members) before requirements are routed to members
+                from agno.team._tools import _aresolve_callable_resources
+
+                await _aresolve_callable_resources(team, run_context=run_context)
+
                 # Resolve run_response from run_id if needed
                 if run_response is None and run_id is not None:
                     runs = team_session.runs or []
@@ -10124,6 +10136,11 @@ async def _acontinue_run_stream(
                 _restore_continue_context_metadata_team(
                     run_context, run_response=run_response, run_id=run_id, session=team_session
                 )
+
+                # Resolve callable factories (tools, knowledge, members) before requirements are routed to members
+                from agno.team._tools import _aresolve_callable_resources
+
+                await _aresolve_callable_resources(team, run_context=run_context)
 
                 # Resolve run_response from run_id if needed
                 if run_response is None and run_id is not None:
