@@ -94,6 +94,7 @@ from agno.utils.agent import (
     collect_background_metrics,
     continue_field_conflict,
     isolate_media_scrub_targets,
+    merge_learning_metrics,
     resumes_stopped_run,
     scrub_history_messages_from_run_output,
     scrub_media_from_run_output,
@@ -684,6 +685,7 @@ def _run(
 
                 return run_response
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_run_cancellation(run_response, e, run_messages)
                 try:
                     if agent_session is not None:
@@ -698,6 +700,7 @@ def _run(
                     log_warning(f"Failed to persist cancelled run: {store_err}")
                 return run_response
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 # Handle exceptions during streaming
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
@@ -718,6 +721,7 @@ def _run(
 
                 return run_response
             except KeyboardInterrupt:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_run_cancellation(run_response, KeyboardInterrupt(), run_messages)
                 try:
                     if agent_session is not None:
@@ -744,6 +748,7 @@ def _run(
                     time.sleep(delay)
                     continue
 
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
 
@@ -1200,6 +1205,7 @@ def _run_stream(
 
                 break
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_run_cancellation(run_response, e, run_messages)
                 cancelled_event, completed_event = _build_cancel_terminal_events(
                     agent,
@@ -1224,6 +1230,7 @@ def _run_stream(
                     yield run_response
                 break
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 # Handle exceptions during streaming
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
@@ -1254,6 +1261,7 @@ def _run_stream(
                 yield run_error
                 break
             except KeyboardInterrupt:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_run_cancellation(run_response, KeyboardInterrupt(), run_messages)
                 cancelled_event, completed_event = _build_cancel_terminal_events(
                     agent,
@@ -1289,6 +1297,7 @@ def _run_stream(
                     time.sleep(delay)
                     continue
 
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
                 # Add error event to list of events
@@ -1898,6 +1907,7 @@ async def _arun(
                 return run_response
 
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_run_cancellation(run_response, e, run_messages)
                 try:
                     if agent_session is not None:
@@ -1912,6 +1922,7 @@ async def _arun(
                     log_warning(f"Failed to persist cancelled run: {store_err}")
                 return run_response
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 # Handle exceptions during streaming
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
@@ -1932,6 +1943,7 @@ async def _arun(
 
                 return run_response
             except (KeyboardInterrupt, asyncio.CancelledError) as cancel_exc:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_run_cancellation(run_response, KeyboardInterrupt(), run_messages)
                 if agent_session is not None:
                     if isinstance(cancel_exc, asyncio.CancelledError):
@@ -1969,6 +1981,7 @@ async def _arun(
                     await asyncio.sleep(delay)
                     continue
 
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
 
@@ -2613,6 +2626,7 @@ async def _arun_stream(
                 break
 
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_run_cancellation(run_response, e, run_messages)
                 cancelled_event, completed_event = _build_cancel_terminal_events(
                     agent,
@@ -2638,6 +2652,7 @@ async def _arun_stream(
                 break
 
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 # Handle exceptions during async streaming
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
@@ -2672,6 +2687,7 @@ async def _arun_stream(
                 break
 
             except (KeyboardInterrupt, asyncio.CancelledError, GeneratorExit) as cancel_exc:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_run_cancellation(run_response, KeyboardInterrupt(), run_messages)
                 # Build terminal events first so they are stored on the run
                 cancelled_event, completed_event = _build_cancel_terminal_events(
@@ -2722,6 +2738,7 @@ async def _arun_stream(
                     continue
 
                 # Handle exceptions during async streaming
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error(run_response, locals().get("run_messages"))
                 # Add error event to list of events

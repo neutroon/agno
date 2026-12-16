@@ -219,6 +219,7 @@ def _process_learnings(
     run_messages: RunMessages,
     session: TeamSession,
     user_id: Optional[str],
+    collector: Optional[RunMetrics] = None,
 ) -> Optional[RunMetrics]:
     """Process learnings from conversation (runs in background thread)."""
     if team._learning is None:
@@ -226,7 +227,7 @@ def _process_learnings(
 
     from agno.metrics import RunMetrics
 
-    collector = RunMetrics()
+    collector = collector if collector is not None else RunMetrics()
     try:
         # Learn from what the run keeps: a message sent with add_to_agent_memory=False is not the conversation.
         messages = [m for m in run_messages.messages if m.add_to_agent_memory] if run_messages else []
@@ -248,6 +249,7 @@ async def _aprocess_learnings(
     run_messages: RunMessages,
     session: TeamSession,
     user_id: Optional[str],
+    collector: Optional[RunMetrics] = None,
 ) -> Optional[RunMetrics]:
     """Async process learnings from conversation."""
     if team._learning is None:
@@ -255,7 +257,7 @@ async def _aprocess_learnings(
 
     from agno.metrics import RunMetrics
 
-    collector = RunMetrics()
+    collector = collector if collector is not None else RunMetrics()
     try:
         # Learn from what the run keeps: a message sent with add_to_agent_memory=False is not the conversation.
         messages = [m for m in run_messages.messages if m.add_to_agent_memory] if run_messages else []
@@ -295,14 +297,21 @@ def _start_learning_future(
         existing_future.cancel()
 
     if team._learning is not None:
+        from agno.metrics import RunMetrics
+        from agno.utils.agent import track_learning_metrics
+
         log_debug("Starting learning extraction in background thread.")
-        return team.background_executor.submit(
+        collector = RunMetrics()
+        future = team.background_executor.submit(
             _process_learnings,
             team,
             run_messages=run_messages,
             session=session,
             user_id=user_id,
+            collector=collector,
         )
+        track_learning_metrics(future, collector)
+        return future
 
     return None
 
@@ -334,14 +343,21 @@ async def _astart_learning_task(
             pass
 
     if team._learning is not None:
+        from agno.metrics import RunMetrics
+        from agno.utils.agent import track_learning_metrics
+
         log_debug("Starting learning extraction as async task.")
-        return asyncio.create_task(
+        collector = RunMetrics()
+        task = asyncio.create_task(
             _aprocess_learnings(
                 team,
                 run_messages=run_messages,
                 session=session,
                 user_id=user_id,
+                collector=collector,
             )
         )
+        track_learning_metrics(task, collector)
+        return task
 
     return None

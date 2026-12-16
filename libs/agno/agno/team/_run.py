@@ -109,6 +109,7 @@ from agno.utils.agent import (
     collect_background_metrics,
     continue_field_conflict,
     resumes_stopped_run,
+    merge_learning_metrics,
     store_media_util,
     tool_call_limit_left,
     validate_input,
@@ -424,6 +425,7 @@ def _run_tasks(
             if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                 from agno.team import _hooks
 
+                merge_learning_metrics(run_response.metrics, learning_future)
                 return _hooks.handle_team_run_paused(
                     team, run_response=run_response, session=session, run_context=run_context
                 )
@@ -522,6 +524,7 @@ def _run_tasks(
         return run_response
 
     except RunCancelledException as e:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=session)
         try:
             _cleanup_and_store(team, run_response=run_response, session=session, run_context=run_context)
@@ -530,6 +533,7 @@ def _run_tasks(
         return run_response
 
     except (InputCheckError, OutputCheckError) as e:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(
@@ -547,6 +551,7 @@ def _run_tasks(
         return run_response
 
     except KeyboardInterrupt:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response = _handle_team_run_cancellation(run_response, KeyboardInterrupt(), run_messages, session=session)
         try:
             _cleanup_and_store(team, run_response=run_response, session=session, run_context=run_context)
@@ -555,6 +560,7 @@ def _run_tasks(
         return run_response
 
     except Exception as e:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
@@ -838,6 +844,7 @@ def _run_tasks_stream(
             if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                 from agno.team import _hooks
 
+                merge_learning_metrics(run_response.metrics, learning_future)
                 yield from _hooks.handle_team_run_paused_stream(
                     team, run_response=run_response, session=session, run_context=run_context
                 )
@@ -1023,6 +1030,7 @@ def _run_tasks_stream(
         log_debug(f"Team Task Run (Stream) End: {run_response.run_id}", center=True, symbol="*")
 
     except RunCancelledException as e:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=session)
         cancelled_event, completed_event = _build_team_cancel_terminal_events(
             team,
@@ -1040,6 +1048,7 @@ def _run_tasks_stream(
             yield run_response
 
     except (InputCheckError, OutputCheckError) as e:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(
@@ -1057,6 +1066,7 @@ def _run_tasks_stream(
         yield run_error
 
     except KeyboardInterrupt:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response = _handle_team_run_cancellation(run_response, KeyboardInterrupt(), run_messages, session=session)
         cancelled_event, completed_event = _build_team_cancel_terminal_events(
             team,
@@ -1074,6 +1084,7 @@ def _run_tasks_stream(
             yield run_response
 
     except Exception as e:
+        merge_learning_metrics(run_response.metrics, learning_future)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
@@ -1317,6 +1328,7 @@ def _run(
                 if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                     from agno.team import _hooks
 
+                    merge_learning_metrics(run_response.metrics, learning_future)
                     return _hooks.handle_team_run_paused(
                         team, run_response=run_response, session=session, run_context=run_context
                     )
@@ -1382,6 +1394,7 @@ def _run(
 
                 return run_response
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=session)
                 try:
                     _cleanup_and_store(team, run_response=run_response, session=session, run_context=run_context)
@@ -1389,6 +1402,7 @@ def _run(
                     log_warning(f"Failed to persist cancelled run: {store_err}")
                 return run_response
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
 
@@ -1411,6 +1425,7 @@ def _run(
 
                 return run_response
             except KeyboardInterrupt:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_team_run_cancellation(
                     run_response, KeyboardInterrupt(), run_messages, session=session
                 )
@@ -1431,6 +1446,7 @@ def _run(
                     time.sleep(delay)
                     continue
 
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
                 run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
@@ -1723,6 +1739,7 @@ def _run_stream(
                 if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                     from agno.team import _hooks
 
+                    merge_learning_metrics(run_response.metrics, learning_future)
                     yield from _hooks.handle_team_run_paused_stream(
                         team, run_response=run_response, session=session, run_context=run_context
                     )
@@ -1841,6 +1858,7 @@ def _run_stream(
 
                 break
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=session)
                 cancelled_event, completed_event = _build_team_cancel_terminal_events(
                     team,
@@ -1858,6 +1876,7 @@ def _run_stream(
                     yield run_response
                 break
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
 
@@ -1878,6 +1897,7 @@ def _run_stream(
                 break
 
             except KeyboardInterrupt:
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response = _handle_team_run_cancellation(
                     run_response, KeyboardInterrupt(), run_messages, session=session
                 )
@@ -1908,6 +1928,7 @@ def _run_stream(
                     time.sleep(delay)
                     continue
 
+                merge_learning_metrics(run_response.metrics, learning_future)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
                 run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
@@ -2352,6 +2373,7 @@ async def _arun_tasks(
             if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                 from agno.team import _hooks
 
+                merge_learning_metrics(run_response.metrics, learning_task)
                 return await _hooks.ahandle_team_run_paused(
                     team, run_response=run_response, session=team_session, run_context=run_context
                 )
@@ -2450,6 +2472,7 @@ async def _arun_tasks(
         return run_response
 
     except RunCancelledException as e:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=team_session)
         if run_response.run_id:
             await adrain_member_tasks(run_response.run_id)
@@ -2461,6 +2484,7 @@ async def _arun_tasks(
         return run_response
 
     except (InputCheckError, OutputCheckError) as e:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(
@@ -2479,6 +2503,7 @@ async def _arun_tasks(
         return run_response
 
     except (KeyboardInterrupt, asyncio.CancelledError) as cancel_exc:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response = _handle_team_run_cancellation(
             run_response, KeyboardInterrupt(), run_messages, session=team_session
         )
@@ -2499,6 +2524,7 @@ async def _arun_tasks(
         return run_response
 
     except Exception as e:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
@@ -2801,6 +2827,7 @@ async def _arun_tasks_stream(
             if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                 from agno.team import _hooks
 
+                merge_learning_metrics(run_response.metrics, learning_task)
                 async for item in _hooks.ahandle_team_run_paused_stream(  # type: ignore[assignment]
                     team, run_response=run_response, session=team_session, run_context=run_context
                 ):
@@ -2990,6 +3017,7 @@ async def _arun_tasks_stream(
         log_debug(f"Team Task Run (Async Stream) End: {run_response.run_id}", center=True, symbol="*")
 
     except RunCancelledException as e:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=team_session)
         cancelled_event, completed_event = _build_team_cancel_terminal_events(
             team,
@@ -3010,6 +3038,7 @@ async def _arun_tasks_stream(
             yield run_response
 
     except (InputCheckError, OutputCheckError) as e:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(
@@ -3028,6 +3057,7 @@ async def _arun_tasks_stream(
         yield run_error
 
     except (KeyboardInterrupt, asyncio.CancelledError, GeneratorExit) as cancel_exc:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response = _handle_team_run_cancellation(
             run_response, KeyboardInterrupt(), run_messages, session=team_session
         )
@@ -3059,6 +3089,7 @@ async def _arun_tasks_stream(
             yield run_response
 
     except Exception as e:
+        merge_learning_metrics(run_response.metrics, learning_task)
         run_response.status = RunStatus.error
         flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
         run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
@@ -3341,6 +3372,7 @@ async def _arun(
                 if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                     from agno.team import _hooks
 
+                    merge_learning_metrics(run_response.metrics, learning_task)
                     return await _hooks.ahandle_team_run_paused(
                         team, run_response=run_response, session=team_session, run_context=run_context
                     )
@@ -3404,6 +3436,7 @@ async def _arun(
                 return run_response
 
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=team_session)
                 if run_response.run_id:
                     await adrain_member_tasks(run_response.run_id)
@@ -3414,6 +3447,7 @@ async def _arun(
                 return run_response
 
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
                 run_error = create_team_run_error_event(
@@ -3434,6 +3468,7 @@ async def _arun(
                 return run_response
 
             except (KeyboardInterrupt, asyncio.CancelledError) as cancel_exc:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_team_run_cancellation(
                     run_response, KeyboardInterrupt(), run_messages, session=team_session
                 )
@@ -3465,6 +3500,7 @@ async def _arun(
                     await asyncio.sleep(delay)
                     continue
 
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
                 run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
@@ -3951,6 +3987,7 @@ async def _arun_stream(
                 if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
                     from agno.team import _hooks
 
+                    merge_learning_metrics(run_response.metrics, learning_task)
                     async for item in _hooks.ahandle_team_run_paused_stream(  # type: ignore[assignment]
                         team, run_response=run_response, session=team_session, run_context=run_context
                     ):
@@ -4074,6 +4111,7 @@ async def _arun_stream(
                 log_debug(f"Team Run End: {run_response.run_id}", center=True, symbol="*")
                 break
             except RunCancelledException as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_team_run_cancellation(run_response, e, run_messages, session=team_session)
                 cancelled_event, completed_event = _build_team_cancel_terminal_events(
                     team,
@@ -4094,6 +4132,7 @@ async def _arun_stream(
                 break
 
             except (InputCheckError, OutputCheckError) as e:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
                 run_error = create_team_run_error_event(
@@ -4116,6 +4155,7 @@ async def _arun_stream(
                 break
 
             except (KeyboardInterrupt, asyncio.CancelledError, GeneratorExit) as cancel_exc:
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response = _handle_team_run_cancellation(
                     run_response, KeyboardInterrupt(), run_messages, session=team_session
                 )
@@ -4159,6 +4199,7 @@ async def _arun_stream(
                     await asyncio.sleep(delay)
                     continue
 
+                merge_learning_metrics(run_response.metrics, learning_task)
                 run_response.status = RunStatus.error
                 flush_in_flight_messages_on_error_team(run_response, locals().get("run_messages"))
                 run_error = create_team_run_error_event(run_response, error=str(e), error_type=error_type_of(e))
