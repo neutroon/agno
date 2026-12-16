@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from asyncio import Future, Task
 from copy import deepcopy
 from typing import (
@@ -12,16 +13,18 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Tuple,
     Type,
     TypeVar,
     Union,
 )
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel
 
 from agno.db.base import AsyncBaseDb
 from agno.media import Audio, File, Image, Video
-from agno.metrics import RunMetrics, SessionMetrics
+from agno.metrics import RunMetrics, SessionMetrics, merge_background_metrics
 from agno.models.message import Message
 from agno.models.response import ModelResponse
 from agno.run import RunContext
@@ -209,6 +212,56 @@ def wait_for_thread_tasks_stream(
             log_warning(f"Error in learning extraction: {str(e)}")
 
 
+# The metrics collector of each background learning task or future, so a run that ends before the
+# extraction finishes still records the learning model calls that did. A collector is collected once:
+# its entry is set to None, so a run that merged it and then fails does not count it twice.
+_learning_collectors: "WeakKeyDictionary[Any, Optional[RunMetrics]]" = WeakKeyDictionary()
+_learning_collectors_lock = threading.Lock()
+
+# Copies of a collector a worker thread is still writing to can fail when a write resizes it mid-copy
+_LEARNING_SNAPSHOT_ATTEMPTS = 5
+
+
+def track_learning_metrics(future_or_task: Any, collector: RunMetrics) -> None:
+    """Register the metrics collector a background learning task or future accumulates into."""
+    with _learning_collectors_lock:
+        _learning_collectors[future_or_task] = collector
+
+
+def _take_learning_metrics(future_or_task: Any) -> Tuple[bool, Optional[RunMetrics]]:
+    """Return whether the task is tracked, and what its collector holds unless it was already collected.
+
+    A task still running in its thread is copied. The entry is marked collected only once the copy
+    succeeded, so a failed copy leaves the collector for a later collection.
+    """
+    with _learning_collectors_lock:
+        if future_or_task not in _learning_collectors:
+            return False, None
+        collector = _learning_collectors[future_or_task]
+    if collector is None:
+        return True, None
+
+    snapshot: Optional[RunMetrics] = collector
+    if not future_or_task.done():
+        snapshot = None
+        for _ in range(_LEARNING_SNAPSHOT_ATTEMPTS):
+            try:
+                snapshot = deepcopy(collector)
+                break
+            except Exception:
+                continue
+        if snapshot is None:
+            log_warning("Could not copy the learning metrics of a running extraction; they are not merged.")
+            return True, None
+
+    with _learning_collectors_lock:
+        if _learning_collectors.get(future_or_task) is not collector:
+            # Collected meanwhile by another caller
+            return True, None
+        _learning_collectors[future_or_task] = None
+    return True, snapshot
+
+
 def collect_background_metrics(*futures_or_tasks: Any) -> List["RunMetrics"]:
     """Collect RunMetrics returned by completed background futures/tasks.
 
@@ -216,10 +269,20 @@ def collect_background_metrics(*futures_or_tasks: Any) -> List["RunMetrics"]:
     streaming variants) to gather the isolated metrics collectors produced by
     background memory and learning tasks.  Each argument can be a
     ``concurrent.futures.Future``, ``asyncio.Task``, or ``None``.
+
+    A learning task registered with track_learning_metrics is collected once, even if it was
+    cancelled or is still running: what it recorded so far is returned.
     """
     collected: List[RunMetrics] = []
     for f in futures_or_tasks:
-        if f is None or not f.done():
+        if f is None:
+            continue
+        tracked, learning_metrics = _take_learning_metrics(f)
+        if tracked:
+            if learning_metrics is not None:
+                collected.append(learning_metrics)
+            continue
+        if not f.done():
             continue
         try:
             result = f.result()
@@ -228,6 +291,22 @@ def collect_background_metrics(*futures_or_tasks: Any) -> List["RunMetrics"]:
         except BaseException:
             pass
     return collected
+
+
+def merge_learning_metrics(run_metrics: Optional[RunMetrics], learning_task: Optional[Any]) -> None:
+    """Merge a background learning task's model usage into a run that ends without completing.
+
+    For a paused, cancelled or failed run: stops the extraction and merges the learning model
+    calls it has recorded, without waiting. Calls still in flight at that point are not counted.
+    It never waits or awaits, so it serves sync runs (a ``concurrent.futures.Future``) and async
+    runs (an ``asyncio.Task``) alike, and a cancellation cannot interrupt it before the run is stored.
+    """
+    if learning_task is None:
+        return
+    if not learning_task.done():
+        # A task records each call as it finishes; a thread that already started keeps running
+        learning_task.cancel()
+    merge_background_metrics(run_metrics, collect_background_metrics(learning_task))
 
 
 def collect_joint_images(
