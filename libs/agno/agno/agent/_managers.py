@@ -268,6 +268,7 @@ def process_learnings(
     session: AgentSession,
     user_id: Optional[str],
     run_context: Optional[Any] = None,
+    collector: Optional[RunMetrics] = None,
 ) -> Optional[RunMetrics]:
     """Process learnings from conversation (runs in background thread)."""
     if agent._learning is None:
@@ -275,7 +276,7 @@ def process_learnings(
 
     from agno.metrics import RunMetrics
 
-    collector = RunMetrics()
+    collector = collector if collector is not None else RunMetrics()
     try:
         # Snapshot: learning runs concurrently while the model call appends to the live list
         messages = list(run_messages.messages) if run_messages else []
@@ -304,6 +305,7 @@ async def aprocess_learnings(
     session: AgentSession,
     user_id: Optional[str],
     run_context: Optional[Any] = None,
+    collector: Optional[RunMetrics] = None,
 ) -> Optional[RunMetrics]:
     """Async process learnings from conversation."""
     if agent._learning is None:
@@ -311,7 +313,7 @@ async def aprocess_learnings(
 
     from agno.metrics import RunMetrics
 
-    collector = RunMetrics()
+    collector = collector if collector is not None else RunMetrics()
     try:
         # Snapshot: learning runs concurrently while the model call appends to the live list
         messages = list(run_messages.messages) if run_messages else []
@@ -363,16 +365,23 @@ async def astart_learning_task(
 
     # Create new task if learning is enabled
     if agent._learning is not None:
+        from agno.metrics import RunMetrics
+        from agno.utils.agent import track_learning_metrics
+
         log_debug("Starting learning extraction as async task.")
-        return create_task(
+        collector = RunMetrics()
+        task = create_task(
             aprocess_learnings(
                 agent,
                 run_messages=run_messages,
                 session=session,
                 user_id=user_id,
                 run_context=run_context,
+                collector=collector,
             )
         )
+        track_learning_metrics(task, collector)
+        return task
 
     return None
 
@@ -403,14 +412,21 @@ def start_learning_future(
 
     # Create new future if learning is enabled
     if agent._learning is not None:
+        from agno.metrics import RunMetrics
+        from agno.utils.agent import track_learning_metrics
+
         log_debug("Starting learning extraction in background thread.")
-        return agent.background_executor.submit(
+        collector = RunMetrics()
+        future = agent.background_executor.submit(
             process_learnings,
             agent,
             run_messages=run_messages,
             session=session,
             user_id=user_id,
             run_context=run_context,
+            collector=collector,
         )
+        track_learning_metrics(future, collector)
+        return future
 
     return None
