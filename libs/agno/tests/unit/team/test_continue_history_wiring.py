@@ -133,6 +133,11 @@ def _fake_aget_continue_run_messages(captured: dict):
 # ---------------------------------------------------------------------------
 
 
+async def _no_callable_resources(team, run_context=None) -> None:
+    """Stands in for callable resolution, which would call the MagicMock team's attributes as factories."""
+    return None
+
+
 def _patch_sync_dispatch(monkeypatch: pytest.MonkeyPatch, team_session: TeamSession) -> None:
     """Patch everything ``continue_run_dispatch`` and
     ``_continue_run_dispatch_stream_with_member_events`` touch before the
@@ -168,6 +173,8 @@ def _patch_sync_dispatch(monkeypatch: pytest.MonkeyPatch, team_session: TeamSess
     )
     monkeypatch.setattr(_response, "get_response_format", lambda team, run_context=None: None)
     monkeypatch.setattr(_tools, "_determine_tools_for_model", lambda *a, **kw: [])
+    monkeypatch.setattr(_tools, "_resolve_callable_resources", lambda team, run_context=None: None)
+    monkeypatch.setattr(_tools, "_aresolve_callable_resources", _no_callable_resources)
 
 
 def _patch_async_dispatch(monkeypatch: pytest.MonkeyPatch, team_session: TeamSession) -> None:
@@ -192,6 +199,8 @@ def _patch_async_dispatch(monkeypatch: pytest.MonkeyPatch, team_session: TeamSes
     monkeypatch.setattr(_init, "_disconnect_connectable_tools", lambda team: None)
     monkeypatch.setattr(_init, "_disconnect_mcp_tools", fake_disconnect_mcp_tools)
     monkeypatch.setattr(_tools, "_determine_tools_for_model", lambda *a, **kw: [])
+    monkeypatch.setattr(_tools, "_resolve_callable_resources", lambda team, run_context=None: None)
+    monkeypatch.setattr(_tools, "_aresolve_callable_resources", _no_callable_resources)
 
 
 # ===========================================================================
@@ -294,6 +303,8 @@ def test_sync_stream_member_events_team_level_branch_passes_run_id(monkeypatch: 
     """Site 4: the ``if has_team_level:`` branch."""
     monkeypatch.setattr(_response, "get_response_format", lambda team, run_context=None: None)
     monkeypatch.setattr(_tools, "_determine_tools_for_model", lambda *a, **kw: [])
+    monkeypatch.setattr(_tools, "_resolve_callable_resources", lambda team, run_context=None: None)
+    monkeypatch.setattr(_tools, "_aresolve_callable_resources", _no_callable_resources)
     captured: dict = {}
     monkeypatch.setattr(_run, "_get_continue_run_messages", _fake_get_continue_run_messages(captured))
 
@@ -332,6 +343,8 @@ def test_sync_stream_member_events_member_only_branch_passes_run_id(monkeypatch:
     requirements survived member routing)."""
     monkeypatch.setattr(_response, "get_response_format", lambda team, run_context=None: None)
     monkeypatch.setattr(_tools, "_determine_tools_for_model", lambda *a, **kw: [])
+    monkeypatch.setattr(_tools, "_resolve_callable_resources", lambda team, run_context=None: None)
+    monkeypatch.setattr(_tools, "_aresolve_callable_resources", _no_callable_resources)
     captured: dict = {}
     monkeypatch.setattr(_run, "_get_continue_run_messages", _fake_get_continue_run_messages(captured))
 

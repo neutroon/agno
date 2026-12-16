@@ -47,6 +47,10 @@ class RunContext:
     # Merged AFTER agent.tools during tool resolution
     client_tools: Optional[List[Any]] = None
 
+    # The run whose callable factories were already resolved into tools/knowledge/members, so a
+    # later tool determination in the same run does not call them again
+    callables_resolved_run_id: Optional[str] = field(default=None, repr=False, compare=False)
+
 
 class _EventIndexCarrier:
     """Plain (non-dataclass) base carrying ``event_index``.

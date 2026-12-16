@@ -61,6 +61,15 @@ from agno.utils.team import (
 )
 
 
+def _resolve_callable_resources(team: "Team", run_context: "RunContext") -> None:
+    """Resolve all callable factories (tools, knowledge, members)."""
+    from agno.utils.callables import resolve_callable_knowledge, resolve_callable_members, resolve_callable_tools
+
+    resolve_callable_tools(team, run_context)
+    resolve_callable_knowledge(team, run_context)
+    resolve_callable_members(team, run_context)
+
+
 async def _aresolve_callable_resources(team: "Team", run_context: "RunContext") -> None:
     """Resolve all callable factories (tools, knowledge, members) asynchronously."""
     from agno.utils.callables import aresolve_callable_knowledge, aresolve_callable_members, aresolve_callable_tools
@@ -155,16 +164,11 @@ def _determine_tools_for_model(
         get_resolved_knowledge,
         get_resolved_members,
         get_resolved_tools,
-        resolve_callable_knowledge,
-        resolve_callable_members,
-        resolve_callable_tools,
     )
 
-    # In sync mode, resolve callable factories now
-    if not async_mode:
-        resolve_callable_tools(team, run_context)
-        resolve_callable_knowledge(team, run_context)
-        resolve_callable_members(team, run_context)
+    # In sync mode, resolve callable factories now, unless they were already resolved for this run
+    if not async_mode and run_context.callables_resolved_run_id != run_context.run_id:
+        _resolve_callable_resources(team, run_context=run_context)
 
     resolved_tools = get_resolved_tools(team, run_context)
     resolved_knowledge = get_resolved_knowledge(team, run_context)
@@ -622,9 +626,10 @@ def _find_member_by_id(
         if url_safe_member_id == member_id:
             return i, member
 
-        # If this member is a team, search its members recursively
+        # If this member is a team, search its members recursively. Not with this run_context: its
+        # resolved members are this team's, which hold the sub-team itself.
         if isinstance(member, Team):
-            result = member._find_member_by_id(member_id, run_context=run_context)
+            result = member._find_member_by_id(member_id)
             if result is not None:
                 return result
 
@@ -660,8 +665,9 @@ def _find_member_route_by_id(
         if url_safe_member_id == member_id:
             return i, member
 
+        # The sub-team's own members: this run_context's resolved members are this team's
         if isinstance(member, Team):
-            result = member._find_member_by_id(member_id, run_context=run_context)
+            result = member._find_member_by_id(member_id)
             if result is not None:
                 return i, member
 

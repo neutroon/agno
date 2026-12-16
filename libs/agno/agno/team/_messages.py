@@ -124,10 +124,9 @@ def get_members_system_message_content(
                 content += f"{pad}  Role: {member.role}\n"
             if member.description is not None:
                 content += f"{pad}  Description: {member.description}\n"
+            # The sub-team's own members: this run_context's resolved members are this team's
             if member.members is not None:
-                content += member.get_members_system_message_content(
-                    indent=indent + 2, run_context=run_context, async_mode=async_mode
-                )
+                content += member.get_members_system_message_content(indent=indent + 2, async_mode=async_mode)
             content += f"{pad}</member>\n"
         else:
             if indent == 0:
