@@ -346,6 +346,9 @@ class Message(BaseModel):
 
         if self.references:
             message_dict["references"] = self.references.model_dump()
+        # Only the search queries are kept: the rest of the citations is provider payload
+        if self.citations is not None and self.citations.search_queries:
+            message_dict["citations"] = {"search_queries": list(self.citations.search_queries)}
         if self.metrics:
             message_dict["metrics"] = self.metrics.to_dict()
             if not message_dict["metrics"]:

@@ -64,6 +64,20 @@ from agno.utils.tools import get_function_call_for_tool_call, get_function_call_
 _ALL_RUN_OUTPUT_EVENT_TYPES = RUN_OUTPUT_EVENT_TYPES + TEAM_RUN_OUTPUT_EVENT_TYPES + WORKFLOW_RUN_OUTPUT_EVENT_TYPES
 
 
+def _keep_earlier_search_queries(earlier: Optional[Citations], later: Citations) -> Citations:
+    """Return the later chunk's citations with the search queries of earlier chunks of the same request.
+
+    Providers can send a later chunk with no search queries (Gemini sends an empty list), which would
+    otherwise erase the queries an earlier chunk of the same response reported.
+    """
+    if earlier is None or not earlier.search_queries:
+        return later
+    queries = list(dict.fromkeys([*earlier.search_queries, *(later.search_queries or [])]))
+    if queries == later.search_queries:
+        return later
+    return later.model_copy(update={"search_queries": queries})
+
+
 @dataclass
 class MessageData:
     response_role: Optional[Literal["system", "user", "assistant", "tool"]] = None
@@ -320,17 +334,20 @@ class Model(ABC):
         # If we've exhausted all retries, raise the last exception
         raise last_exception  # type: ignore
 
-    def _invoke_stream_with_retry(self, **kwargs) -> Iterator[ModelResponse]:
+    def _invoke_stream_with_retry(self, stream_data: Optional[MessageData] = None, **kwargs) -> Iterator[ModelResponse]:
         """
         Invoke the model stream with retry logic for ModelProviderError.
 
         This method wraps the invoke_stream() call and retries on ModelProviderError
-        with optional exponential backoff. Note that retries restart the entire stream.
+        with optional exponential backoff. Note that retries restart the entire stream,
+        so the citations gathered from the failed attempt are dropped from stream_data.
         """
         last_exception: Optional[ModelProviderError] = None
         retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
 
         for attempt in range(self.retries + 1):
+            if stream_data is not None:
+                stream_data.response_citations = None
             try:
                 yield from self.invoke_stream(**kwargs)
                 return  # Success, exit the retry loop
@@ -366,23 +383,28 @@ class Model(ABC):
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
 
-                yield from self._invoke_stream_with_retry(**kwargs, retry_with_guidance=True)
+                yield from self._invoke_stream_with_retry(stream_data=stream_data, **kwargs, retry_with_guidance=True)
                 return  # Success, exit after regeneration
 
         # If we've exhausted all retries, raise the last exception
         raise last_exception  # type: ignore
 
-    async def _ainvoke_stream_with_retry(self, **kwargs) -> AsyncIterator[ModelResponse]:
+    async def _ainvoke_stream_with_retry(
+        self, stream_data: Optional[MessageData] = None, **kwargs
+    ) -> AsyncIterator[ModelResponse]:
         """
         Asynchronously invoke the model stream with retry logic for ModelProviderError.
 
         This method wraps the ainvoke_stream() call and retries on ModelProviderError
-        with optional exponential backoff. Note that retries restart the entire stream.
+        with optional exponential backoff. Note that retries restart the entire stream,
+        so the citations gathered from the failed attempt are dropped from stream_data.
         """
         last_exception: Optional[ModelProviderError] = None
         retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
 
         for attempt in range(self.retries + 1):
+            if stream_data is not None:
+                stream_data.response_citations = None
             try:
                 async for response in self.ainvoke_stream(**kwargs):
                     yield response
@@ -419,7 +441,9 @@ class Model(ABC):
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
 
-                async for response in self._ainvoke_stream_with_retry(**kwargs, retry_with_guidance=True):
+                async for response in self._ainvoke_stream_with_retry(
+                    stream_data=stream_data, **kwargs, retry_with_guidance=True
+                ):
                     yield response
                 return  # Success, exit after regeneration
 
@@ -1354,6 +1378,7 @@ class Model(ABC):
         """
 
         for response_delta in self._invoke_stream_with_retry(
+            stream_data=stream_data,
             messages=messages,
             assistant_message=assistant_message,
             response_format=response_format,
@@ -1635,6 +1660,7 @@ class Model(ABC):
         Process a streaming response from the model with retry logic for ModelProviderError.
         """
         async for response_delta in self._ainvoke_stream_with_retry(
+            stream_data=stream_data,
             messages=messages,
             assistant_message=assistant_message,
             response_format=response_format,
@@ -1975,7 +2001,9 @@ class Model(ABC):
             should_yield = True
 
         if model_response_delta.citations is not None:
-            stream_data.response_citations = model_response_delta.citations
+            stream_data.response_citations = _keep_earlier_search_queries(
+                stream_data.response_citations, model_response_delta.citations
+            )
             should_yield = True
 
         if model_response_delta.provider_data:
