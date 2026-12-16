@@ -684,6 +684,9 @@ class Model(ABC):
                 e.partial_response = model_response
                 raise
 
+            # The model that answered this call, which a fallback may have replaced
+            assistant_message.model = self.id
+            assistant_message.model_provider = self.get_provider()
             # Accumulate metrics for non-stream responses
             if run_response is not None and model_response.response_usage is not None:
                 from agno.metrics import accumulate_model_metrics
@@ -914,6 +917,9 @@ class Model(ABC):
                 e.partial_response = model_response
                 raise
 
+            # The model that answered this call, which a fallback may have replaced
+            assistant_message.model = self.id
+            assistant_message.model_provider = self.get_provider()
             # Accumulate metrics for non-stream responses
             if run_response is not None and model_response.response_usage is not None:
                 from agno.metrics import accumulate_model_metrics
@@ -1422,6 +1428,9 @@ class Model(ABC):
                             streaming_responses.append(response)
                         yield response
                 finally:
+                    # The model that answered this call, which a fallback may have replaced
+                    assistant_message.model = self.id
+                    assistant_message.model_provider = self.get_provider()
                     # Accumulate metrics for this streamed iteration (also on cancel)
                     if run_response is not None and assistant_message.metrics is not None:
                         from agno.metrics import accumulate_model_metrics
@@ -1443,6 +1452,9 @@ class Model(ABC):
                     run_response=run_response,
                     compress_tool_results=_compress_tool_results,
                 )
+                # The model that answered this call, which a fallback may have replaced
+                assistant_message.model = self.id
+                assistant_message.model_provider = self.get_provider()
                 # Accumulate metrics for non-streamed response within stream
                 if run_response is not None and model_response.response_usage is not None:
                     from agno.metrics import accumulate_model_metrics
@@ -1704,6 +1716,9 @@ class Model(ABC):
                             streaming_responses.append(model_response_delta)
                         yield model_response_delta
                 finally:
+                    # The model that answered this call, which a fallback may have replaced
+                    assistant_message.model = self.id
+                    assistant_message.model_provider = self.get_provider()
                     # Accumulate metrics for this streamed iteration (also on cancel)
                     if run_response is not None and assistant_message.metrics is not None:
                         from agno.metrics import accumulate_model_metrics
@@ -1725,6 +1740,9 @@ class Model(ABC):
                     run_response=run_response,
                     compress_tool_results=_compress_tool_results,
                 )
+                # The model that answered this call, which a fallback may have replaced
+                assistant_message.model = self.id
+                assistant_message.model_provider = self.get_provider()
                 # Accumulate metrics for non-streamed response within stream
                 if run_response is not None and model_response.response_usage is not None:
                     from agno.metrics import accumulate_model_metrics
