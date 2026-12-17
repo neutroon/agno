@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from inspect import isawaitable
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, List, Optional, Union
+from typing import Any, AsyncGenerator, Awaitable, Callable, Iterator, List, Optional, Union
 
 from agno.exceptions import ContextWindowExceededError, ModelProviderError, ModelRateLimitError
 from agno.models.base import Model
@@ -352,10 +352,15 @@ async def acall_model_stream_with_fallback(
     fallback_config: Optional[FallbackConfig],
     recover_from_overflow: Optional[Callable[[], Union[bool, Awaitable[bool]]]] = None,
     **kwargs: Any,
-) -> AsyncIterator[StreamEvent]:
-    """Async variant of call_model_stream_with_fallback."""
+) -> AsyncGenerator[StreamEvent, None]:
+    """Async variant of call_model_stream_with_fallback.
+
+    Each stream is closed as soon as it is left: an async generator that is not closed runs its
+    cleanup only when collected, after the run has stored the usage its request received.
+    """
+    events = model.aresponse_stream(**kwargs)
     try:
-        async for event in model.aresponse_stream(**kwargs):
+        async for event in events:
             yield event
     except ModelProviderError as primary_error:
         if (
@@ -363,12 +368,15 @@ async def acall_model_stream_with_fallback(
             and _is_context_overflow(primary_error)
             and await _arecovered_from_overflow(recover_from_overflow)
         ):
+            retry_events = model.aresponse_stream(**kwargs)
             try:
-                async for event in model.aresponse_stream(**kwargs):
+                async for event in retry_events:
                     yield event
                 return
             except ModelProviderError as retry_error:
                 primary_error = retry_error
+            finally:
+                await retry_events.aclose()
         fallbacks = get_fallback_models(fallback_config, primary_error)
         if not fallbacks:
             # Not a bare raise: that re-raises the first error, and after a failed retry the
@@ -376,15 +384,21 @@ async def acall_model_stream_with_fallback(
             raise primary_error
         log_warning(f"Primary model '{model.id}' failed. Trying fallback models...: {primary_error}")
         yield ModelResponse(event=ModelResponseEvent.fallback_model_activated.value)
-        async for event in _atry_fallback_models_stream(
+        fallback_events = _atry_fallback_models_stream(
             fallbacks,
             primary_error,
             _clean_kwargs_for_fallback(kwargs),
             model.id,
             fallback_config,
             original_messages=kwargs.get("messages"),
-        ):
-            yield event
+        )
+        try:
+            async for event in fallback_events:
+                yield event
+        finally:
+            await fallback_events.aclose()
+    finally:
+        await events.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -499,7 +513,7 @@ async def _atry_fallback_models_stream(
     primary_model_id: str = "",
     fallback_config: Optional[FallbackConfig] = None,
     original_messages: Optional[List[Message]] = None,
-) -> AsyncIterator[StreamEvent]:
+) -> AsyncGenerator[StreamEvent, None]:
     """Async: try each fallback model stream in order. Raises the primary error if all fail.
 
     Messages the successful fallback appends are synced back into original_messages
@@ -510,8 +524,12 @@ async def _atry_fallback_models_stream(
         try:
             log_warning(f"Trying fallback model {i + 1}/{len(fallback_models)}: {fallback.id}")
             attempt_kwargs = _copy_kwargs_with_fresh_messages(kwargs)
-            async for event in fallback.aresponse_stream(**attempt_kwargs):
-                yield event
+            events = fallback.aresponse_stream(**attempt_kwargs)
+            try:
+                async for event in events:
+                    yield event
+            finally:
+                await events.aclose()
             _sync_appended_messages(original_messages, attempt_kwargs.get("messages"), seed_len)
             _notify_fallback(fallback_config, primary_model_id, fallback.id, primary_error)
             return
