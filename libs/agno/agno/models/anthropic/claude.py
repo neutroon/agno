@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict, dataclass
 from os import getenv
 from typing import Any, Callable, Dict, List, Literal, NoReturn, Optional, Type, Union
@@ -8,7 +8,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from agno.exceptions import ModelProviderError, ModelRateLimitError
-from agno.metrics import MessageMetrics
+from agno.metrics import MessageMetrics, StreamedUsage
 from agno.models.base import Model
 from agno.models.message import Citations, DocumentCitation, Message, UrlCitation
 from agno.models.response import ModelResponse
@@ -854,22 +854,24 @@ class Claude(Model):
             # Beta features
             if self._has_beta_features(response_format=response_format, tools=tools):
                 assistant_message.metrics.start_timer()
+                usage = _ClaudeStreamUsage(self)
                 with self.get_client().beta.messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     for chunk in stream:
-                        yield self._parse_provider_response_delta(chunk, response_format=response_format)  # type: ignore
+                        yield from self._with_streamed_usage(chunk, usage, response_format=response_format)
             else:
                 assistant_message.metrics.start_timer()
+                usage = _ClaudeStreamUsage(self)
                 with self.get_client().messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     for chunk in stream:  # type: ignore
-                        yield self._parse_provider_response_delta(chunk, response_format=response_format)  # type: ignore
+                        yield from self._with_streamed_usage(chunk, usage, response_format=response_format)
 
             assistant_message.metrics.stop_timer()
 
@@ -963,22 +965,26 @@ class Claude(Model):
 
             if self._has_beta_features(response_format=response_format, tools=tools):
                 assistant_message.metrics.start_timer()
+                usage = _ClaudeStreamUsage(self)
                 async with self.get_async_client().beta.messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     async for chunk in stream:
-                        yield self._parse_provider_response_delta(chunk, response_format=response_format)  # type: ignore
+                        for model_response in self._with_streamed_usage(chunk, usage, response_format=response_format):
+                            yield model_response
             else:
                 assistant_message.metrics.start_timer()
+                usage = _ClaudeStreamUsage(self)
                 async with self.get_async_client().messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     async for chunk in stream:  # type: ignore
-                        yield self._parse_provider_response_delta(chunk, response_format=response_format)  # type: ignore
+                        for model_response in self._with_streamed_usage(chunk, usage, response_format=response_format):
+                            yield model_response
 
             assistant_message.metrics.stop_timer()
 
@@ -1331,6 +1337,19 @@ class Claude(Model):
 
         return model_response
 
+    def _with_streamed_usage(
+        self, chunk: Any, usage: "_ClaudeStreamUsage", response_format: Optional[Union[Dict, Type[BaseModel]]] = None
+    ) -> Iterator[ModelResponse]:
+        """Parse a stream event, with the usage it adds to what the request reported before it.
+
+        The usage is read from the raw event before it is parsed (Model._parsed_with_usage).
+        """
+        increment = usage.read(chunk)
+        return self._parsed_with_usage(
+            increment,
+            lambda: self._parse_provider_response_delta(chunk, response_format=response_format),  # type: ignore
+        )
+
     def _get_metrics(self, response_usage: Union[Usage, MessageDeltaUsage, BetaUsage]) -> MessageMetrics:
         """
         Parse the given Anthropic-specific usage into an Agno MessageMetrics object.
@@ -1358,3 +1377,38 @@ class Claude(Model):
                 metrics.provider_metrics["service_tier"] = response_usage.service_tier
 
         return metrics
+
+
+class _ClaudeStreamUsage:
+    """The usage of one streamed Claude request, read as Anthropic sends it.
+
+    message_start carries the input and cache usage (and the first output tokens), each
+    message_delta the cumulative usage so far, its optional counts omitted when unchanged, and
+    message_stop the final usage again (the SDK's snapshot of the message). Usage is read on each of
+    them, so a stream cut off by a cancel, a disconnect or an error has counted what it was sent, and
+    each report is sent on as what it adds to the reports before it, so a whole stream adds up to
+    Anthropic's final usage exactly. Beta events have the same types and usage fields.
+    """
+
+    def __init__(self, model: "Claude") -> None:
+        self._model = model
+        self._so_far: Any = None
+        self._increments = StreamedUsage()
+
+    def read(self, event: Any) -> Optional[MessageMetrics]:
+        event_type = getattr(event, "type", None)
+        if event_type in ("message_start", "message_stop"):
+            usage = getattr(getattr(event, "message", None), "usage", None)
+        elif event_type == "message_delta":
+            usage = getattr(event, "usage", None)
+            if usage is not None and self._so_far is not None:
+                # As the SDK accumulates it: the counts a delta carries replace the earlier ones
+                usage = self._so_far.model_copy(
+                    update={name: getattr(usage, name) for name in usage.model_dump(exclude_none=True)}
+                )
+        else:
+            return None
+        if usage is None:
+            return None
+        self._so_far = usage
+        return self._increments.increment(self._model._get_metrics(usage))

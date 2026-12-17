@@ -161,6 +161,43 @@ def _copy_calls(calls: Optional[List[ModelCall]], prefix: Optional[str] = None) 
     return copies
 
 
+class StreamedUsage:
+    """Turns the usage a provider reports so far, on several events of one stream, into increments.
+
+    A stream's usage is the sum of its chunks' usage (Model._populate_stream_data). A provider that
+    reports the usage so far more than once (Anthropic on message_start, message_delta and
+    message_stop; Gemini on every chunk) would be counted once per report, so each report is turned
+    into what it adds to the reports before it. The increments then add up to the last report,
+    wherever the stream stops. Use one per provider request.
+    """
+
+    _FIELDS = tuple(f.name for f in dc_fields(BaseMetrics) if f.name != "cost")
+
+    def __init__(self) -> None:
+        self._reported: Optional["MessageMetrics"] = None
+
+    def increment(self, so_far: "MessageMetrics") -> "MessageMetrics":
+        """The part of the usage reported so far that no earlier report of this request carried."""
+        before = self._reported
+        increment = MessageMetrics(
+            **{name: getattr(so_far, name) - (getattr(before, name) if before else 0) for name in self._FIELDS}
+        )
+        if so_far.cost is not None:
+            increment.cost = so_far.cost - ((before.cost if before else None) or 0)
+        if so_far.provider_metrics:
+            # Numbers are summed when usage is added and other values replaced, so numbers are sent
+            # as increments too, and other values as they are now
+            earlier = (before.provider_metrics if before else None) or {}
+            increment.provider_metrics = {
+                key: value - earlier.get(key, 0)
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                else value
+                for key, value in so_far.provider_metrics.items()
+            }
+        self._reported = so_far
+        return increment
+
+
 # ---------------------------------------------------------------------------
 # Tool Call Metrics
 # ---------------------------------------------------------------------------
