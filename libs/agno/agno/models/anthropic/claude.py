@@ -1370,7 +1370,14 @@ class Claude(Model):
 
         # Anthropic-specific additional fields
         if response_usage.server_tool_use:
-            metrics.provider_metrics = {"server_tool_use": response_usage.server_tool_use.model_dump()}
+            server_tool_use = response_usage.server_tool_use.model_dump()
+            metrics.provider_metrics = {"server_tool_use": server_tool_use}
+            # Server tools are billed per request (web search per search). The nested record is
+            # replaced, not summed, when usage is merged, so the counts are also kept as numbers,
+            # which add up across a stream's reports and across calls in the run's details
+            for name in ("web_search_requests", "web_fetch_requests"):
+                if isinstance(server_tool_use.get(name), int):
+                    metrics.provider_metrics[name] = server_tool_use[name]
         if isinstance(response_usage, Usage):
             if response_usage.service_tier:
                 metrics.provider_metrics = metrics.provider_metrics or {}

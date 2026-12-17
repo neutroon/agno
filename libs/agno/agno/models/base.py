@@ -41,7 +41,7 @@ from agno.exceptions import (
 )
 from agno.media import Audio, File, Image, Video
 from agno.metrics import MessageMetrics, ModelType, ToolCallMetrics
-from agno.models.message import Citations, Message
+from agno.models.message import Citations, Message, union_search_queries
 from agno.models.response import ModelResponse, ModelResponseEvent, ToolExecution
 from agno.run.agent import RUN_OUTPUT_EVENT_TYPES, CustomEvent, RunContentEvent, RunOutput, RunOutputEvent
 from agno.run.requirement import RunRequirement
@@ -66,15 +66,14 @@ _ALL_RUN_OUTPUT_EVENT_TYPES = RUN_OUTPUT_EVENT_TYPES + TEAM_RUN_OUTPUT_EVENT_TYP
 
 
 def _keep_earlier_search_queries(earlier: Optional[Citations], later: Citations) -> Citations:
-    """Return the later chunk's citations with the search queries of earlier chunks of the same request.
+    """Return the later chunk's citations with the search queries of the request so far.
 
-    Providers can send a later chunk with no search queries (Gemini sends an empty list), which would
-    otherwise erase the queries an earlier chunk of the same response reported.
+    The request's queries are the union of every list its chunks reported (union_search_queries).
+    Providers can send a later chunk with no search queries (Gemini sends an empty list), which keeps
+    the queries earlier chunks of the same response reported.
     """
-    if earlier is None or not earlier.search_queries:
-        return later
-    queries = list(dict.fromkeys([*earlier.search_queries, *(later.search_queries or [])]))
-    if queries == later.search_queries:
+    queries = union_search_queries(earlier.search_queries if earlier is not None else None, later.search_queries)
+    if queries == (later.search_queries or []):
         return later
     return later.model_copy(update={"search_queries": queries})
 
@@ -478,6 +477,51 @@ class Model(ABC):
             model_response.response_usage = usage
         yield model_response
 
+    def _count_failed_attempt(
+        self,
+        usage: MessageMetrics,
+        run_response: Optional[Union[RunOutput, TeamRunOutput]],
+        assistant_message: Optional[Message] = None,
+    ) -> None:
+        """Count the usage of a provider request that failed after the provider reported it.
+
+        The request was billed, and produced no message of its own. In a run whose metrics are
+        counted, it is logged there as its own call. Without run metrics, it is added to the metrics
+        of the assistant message the request was made for, when there is one: a retry fills that same
+        message, so its metrics hold every attempt's usage, as a retried stream's do, and a caller
+        that counts usage from its messages (the memory and learning managers) counts it once.
+        """
+        if run_response is not None and run_response.metrics is not None:
+            from agno.metrics import accumulate_model_metrics
+
+            accumulate_model_metrics(ModelResponse(response_usage=usage), self, self.model_type, run_response.metrics)
+        elif assistant_message is not None:
+            self._ensure_message_metrics_initialized(assistant_message)
+            assistant_message.metrics += usage
+
+    def _parse_counting_usage(
+        self,
+        usage: Optional[MessageMetrics],
+        parse: Callable[[], ModelResponse],
+        assistant_message: Optional[Message] = None,
+        run_response: Optional[Union[RunOutput, TeamRunOutput]] = None,
+    ) -> ModelResponse:
+        """Parse a provider's whole response, its usage read from the raw response beforehand.
+
+        A provider's non-stream path reads the usage (and the billed counts) from the raw response
+        and parses it here, so a parser that raises (a retry with guidance, an error the response
+        reports) cannot drop usage the provider returned: the failed request is counted once
+        (_count_failed_attempt), then the error propagates. A response that parses carries the usage
+        its parser reads, as before (subclasses may read it their own way). The streamed twin is
+        _parsed_with_usage.
+        """
+        try:
+            return parse()
+        except Exception:
+            if usage is not None:
+                self._count_failed_attempt(usage, run_response, assistant_message)
+            raise
+
     def _end_failed_stream_attempt(
         self, stream_data: Optional[MessageData], run_response: Optional[Union[RunOutput, TeamRunOutput]]
     ) -> None:
@@ -494,10 +538,8 @@ class Model(ABC):
             return
         usage = stream_data.response_metrics if stream_data.usage_received else None
         if usage is not None:
-            from agno.metrics import accumulate_model_metrics
-
             usage.stop_timer()
-            accumulate_model_metrics(ModelResponse(response_usage=usage), self, self.model_type, run_response.metrics)
+            self._count_failed_attempt(usage, run_response)
         stream_data.usage_received = False
         stream_data.response_metrics = MessageMetrics()
         stream_data.response_metrics.start_timer()
