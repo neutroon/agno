@@ -14,12 +14,13 @@ import pytest
 
 from agno.agent import Agent
 from agno.db.in_memory import InMemoryDb
-from agno.exceptions import ModelProviderError, RunCancelledException
+from agno.exceptions import ModelProviderError, ModelRateLimitError, RunCancelledException
 from agno.metrics import MessageMetrics
 from agno.models.base import Model
 from agno.models.fallback import FallbackConfig
 from agno.models.message import Message
 from agno.models.response import ModelResponse, ModelResponseEvent
+from agno.run.agent import RunOutput
 from agno.run.base import RunStatus
 from agno.team import Team
 
@@ -33,7 +34,7 @@ class _ScriptedModel(Model):
     """Each model call plays the next request of the script, a list of chunks:
     ('usage', (input, output)), ('tool', name or (name, arguments)), ('reasoning', text),
     ('content', text),
-    ('raise', message), ('cancel', None) for a run cancel raised inside the stream, or ('wait', seconds).
+    ('raise', message), ('rate_limit', message), ('guidance', message) for a retry with guidance, ('cancel', None) for a run cancel raised inside the stream, or ('wait', seconds).
     It records the messages each call was sent."""
 
     def __init__(self, model_id: str, requests: List[List[tuple]]):
@@ -50,6 +51,15 @@ class _ScriptedModel(Model):
         kind, value = item
         if kind == "raise":
             raise ModelProviderError(value, model_name=self.id, model_id=self.id, status_code=503)
+        if kind == "guidance":
+            from agno.exceptions import RetryableModelProviderError
+
+            error = RetryableModelProviderError(value)
+            error.original_error = value
+            error.retry_guidance_message = "Try again."
+            raise error
+        if kind == "rate_limit":
+            raise ModelRateLimitError(value, model_name=self.id, model_id=self.id)
         if kind == "usage":
             usage = MessageMetrics(input_tokens=value[0], output_tokens=value[1], total_tokens=sum(value))
             return ModelResponse(role="assistant", response_usage=usage)
@@ -286,7 +296,7 @@ async def test_a_failed_fallback_attempt_logs_its_completed_calls(kind, stream, 
     assert run.status == RunStatus.completed
     _assert_calls_add_up(run)
     # The first fallback's completed request is counted, though its attempt failed
-    counted = [(c.id, c.input_tokens) for c in _model_calls(run) if c.input_tokens]
+    counted = [(c.id, c.input_tokens) for c in _model_calls(run)]
     assert counted == [("first", 100), ("second", 7)]
 
 
@@ -306,7 +316,205 @@ async def test_a_retried_run_logs_every_attempts_calls(kind, stream, use_async):
     run = _stored_run(entity)
     assert run.status == RunStatus.completed
     _assert_calls_add_up(run)
-    assert [c.input_tokens for c in _model_calls(run) if c.input_tokens] == [100, 7]
+    assert [c.input_tokens for c in _model_calls(run)] == [100, 7]
+
+
+# --- a streamed request retried by the model ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["agent", "team"])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("failure", ["raise", "guidance"])
+async def test_a_retried_stream_logs_each_attempt_as_its_own_call(kind, use_async, failure):
+    # Each attempt is its own provider request, priced on its own: the failed one is not merged
+    # into the retry that answered
+    model = _ScriptedModel(
+        "m",
+        [
+            [("usage", (150, 0)), ("content", "Partial"), (failure, "overloaded")],
+            [("usage", (150, 0)), ("usage", (0, 5)), ("content", "Answer.")],
+        ],
+    )
+    model.retries = 1
+    model.delay_between_retries = 0
+    entity = _entity(kind, model)
+    await _run_either(entity, True, use_async)
+    run = _stored_run(entity)
+    assert run.status == RunStatus.completed
+    _assert_calls_add_up(run)
+    calls = _model_calls(run)
+    assert [(c.input_tokens, c.output_tokens) for c in calls] == [(150, 0), (150, 5)]
+    assistant_ids = [m.id for m in run.messages if m.role == "assistant"]
+    assert calls[0].message_id is None and calls[1].message_id == assistant_ids[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("with_run", [False, True])
+async def test_a_retried_stream_without_run_metrics_keeps_both_attempts_usage_on_its_message(use_async, with_run):
+    # Called directly, with no run to log calls to, the failed attempt's usage is not dropped: it
+    # adds up with the retry's in the assistant message's metrics, as before
+    model = _ScriptedModel(
+        "m",
+        [
+            [("usage", (150, 0)), ("content", "Partial"), ("raise", "overloaded")],
+            [("usage", (150, 0)), ("usage", (0, 5)), ("content", "Answer.")],
+        ],
+    )
+    model.retries = 1
+    model.delay_between_retries = 0
+    messages = [Message(role="user", content="Question")]
+    # No run at all, or a run without metrics
+    kwargs: dict = {"run_response": RunOutput(run_id="r")} if with_run else {}
+    if use_async:
+        async for _ in model.aresponse_stream(messages=messages, **kwargs):
+            pass
+    else:
+        for _ in model.response_stream(messages=messages, **kwargs):
+            pass
+    assert len(model.sent) == 2
+    assistant = [m for m in messages if m.role == "assistant"]
+    assert len(assistant) == 1 and assistant[0].metrics is not None
+    metrics = assistant[0].metrics
+    assert (metrics.input_tokens, metrics.output_tokens, metrics.total_tokens) == (300, 5, 305)
+    # Timed from the first attempt, as before
+    assert metrics.duration is not None and metrics.time_to_first_token is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_a_retried_attempt_without_usage_logs_no_call(use_async):
+    # The second attempt fails before any usage: only the attempts that reported usage are calls
+    model = _ScriptedModel(
+        "m",
+        [
+            [("usage", (150, 0)), ("raise", "overloaded")],
+            [("raise", "overloaded")],
+            [("usage", (150, 5)), ("content", "Answer.")],
+        ],
+    )
+    model.retries = 2
+    model.delay_between_retries = 0
+    entity = _entity("agent", model)
+    await _run_either(entity, True, use_async)
+    run = _stored_run(entity)
+    assert run.status == RunStatus.completed and len(model.sent) == 3
+    _assert_calls_add_up(run)
+    assert [(c.input_tokens, c.output_tokens) for c in _model_calls(run)] == [(150, 0), (150, 5)]
+
+
+# --- a request that fails before reporting usage ---
+
+
+def _rate_limited_entity(kind: str) -> Union[Agent, Team]:
+    primary = _ScriptedModel("primary", [[("rate_limit", "rate limited")]])
+    fallback = _ScriptedModel("fallback", [[("usage", (12, 2)), ("content", "Answer.")]])
+    return _entity(kind, primary, fallback_config=FallbackConfig(on_rate_limit=[fallback]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["agent", "team"])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_a_request_without_usage_logs_no_call_streamed_or_not(kind, use_async):
+    # A 429 before the first chunk reports no usage: like the request that is not streamed, the
+    # streamed one logs no call, and the run's calls are the fallback's alone
+    logged = []
+    for stream in (False, True):
+        entity = _rate_limited_entity(kind)
+        await _run_either(entity, stream, use_async)
+        run = _stored_run(entity)
+        assert run.status == RunStatus.completed
+        _assert_calls_add_up(run)
+        logged.append([(c.model_type, c.id, c.input_tokens, c.output_tokens) for c in run.metrics.calls or []])
+        assert all(c.id != "primary" for c in run.metrics.calls or [])
+        assert "primary" not in {e.id for e in (run.metrics.details or {}).get("model", [])}
+    assert logged[0] == logged[1] == [("model", "fallback", 12, 2)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_a_reported_zero_usage_is_still_a_call(use_async):
+    # No usage (None) is not a call; a usage chunk that reports zero tokens is one
+    model = _ScriptedModel("m", [[("usage", (0, 0)), ("content", "Answer.")]])
+    entity = _entity("agent", model)
+    await _run_either(entity, True, use_async)
+    run = _stored_run(entity)
+    _assert_calls_add_up(run)
+    assert [(c.input_tokens, c.output_tokens) for c in _model_calls(run)] == [(0, 0)]
+
+
+# --- a stream stopped part-way: an error, a cancel, a disconnect ---
+
+# The request reports its input tokens in its first chunk, as Anthropic's message_start does
+_FAILS_MID_STREAM = [[("usage", (50, 0)), ("content", "Partial"), ("raise", "connection reset")]]
+_STREAMS_SLOWLY = [[("usage", (50, 0)), ("content", "Partial"), ("content", " answer"), ("usage", (0, 5))]]
+
+
+def _assert_partial_usage_counted(entity: Union[Agent, Team]) -> None:
+    run = _stored_run(entity)
+    _assert_calls_add_up(run)
+    calls = _model_calls(run)
+    assert [(c.input_tokens, c.output_tokens) for c in calls] == [(50, 0)]
+    # The stopped request stored no message of its own: its call has its own id
+    assert calls[0].message_id is None and calls[0].call_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["agent", "team"])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_a_stream_error_counts_the_usage_received(kind, use_async):
+    entity = _entity(kind, _ScriptedModel("m", _FAILS_MID_STREAM))
+    try:
+        await _run_either(entity, True, use_async)
+    except ModelProviderError:
+        pass
+    assert _stored_run(entity).status == RunStatus.error
+    _assert_partial_usage_counted(entity)
+
+
+def _is_content(event: Any) -> bool:
+    return type(event).__name__ == "RunContentEvent" and bool(getattr(event, "content", None))
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_a_cancel_counts_the_usage_received(kind):
+    entity = _entity(kind, _ScriptedModel("m", _STREAMS_SLOWLY))
+    for event in entity.run("Question", stream=True):
+        if _is_content(event):
+            entity.cancel_run(event.run_id)  # type: ignore[union-attr]
+    assert _stored_run(entity).status == RunStatus.cancelled
+    _assert_partial_usage_counted(entity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["agent", "team"])
+async def test_async_cancel_counts_the_usage_received(kind):
+    entity = _entity(kind, _ScriptedModel("m", _STREAMS_SLOWLY))
+    async for event in entity.arun("Question", stream=True):  # type: ignore[union-attr]
+        if _is_content(event):
+            await entity.acancel_run(event.run_id)  # type: ignore[union-attr]
+    assert _stored_run(entity).status == RunStatus.cancelled
+    _assert_partial_usage_counted(entity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["agent", "team"])
+async def test_a_disconnect_counts_the_usage_received(kind):
+    entity = _entity(kind, _ScriptedModel("m", _STREAMS_SLOWLY))
+    events = entity.arun("Question", stream=True)  # type: ignore[union-attr]
+    async for event in events:
+        if _is_content(event):
+            break
+    await events.aclose()
+    # The cancelled run is stored on a detached task, as on a real disconnect
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        session = entity.get_session(session_id="s")
+        if session is not None and session.runs and session.runs[-1].status == RunStatus.cancelled:
+            break
+    assert _stored_run(entity).status == RunStatus.cancelled
+    _assert_partial_usage_counted(entity)
 
 
 # --- an output model ---
@@ -327,6 +535,21 @@ async def test_an_output_model_logs_its_call(kind, stream, use_async):
         e.input_tokens for e in (run.metrics.details or {})["output_model"]
     )
     assert _model_calls(run, "output_model")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["agent", "team"])
+async def test_an_output_model_stream_cancel_counts_the_usage_received(kind):
+    main = _ScriptedModel("m", [[("usage", (30, 4)), ("content", "Main answer.")]])
+    output = _ScriptedModel("output", [[("usage", (20, 0)), ("content", "Formatted"), ("content", " answer")]])
+    entity = _entity(kind, main, output_model=output)
+    async for event in entity.arun("Question", stream=True):  # type: ignore[union-attr]
+        if output.sent and _is_content(event):
+            await entity.acancel_run(event.run_id)  # type: ignore[union-attr]
+    run = _stored_run(entity)
+    assert run.status == RunStatus.cancelled
+    _assert_calls_add_up(run)
+    assert sum(c.input_tokens for c in run.metrics.calls if c.id == "output") >= 20
 
 
 # --- a compaction fold ---

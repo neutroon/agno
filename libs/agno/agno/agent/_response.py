@@ -6,6 +6,7 @@ from collections import deque
 from typing import (
     TYPE_CHECKING,
     Any,
+    AsyncGenerator,
     AsyncIterator,
     Dict,
     Iterator,
@@ -692,7 +693,7 @@ async def agenerate_response_with_output_model_stream(
     run_response: RunOutput,
     run_messages: RunMessages,
     stream_events: bool = False,
-) -> AsyncIterator[RunOutputEvent]:
+) -> AsyncGenerator[RunOutputEvent, None]:
     """Parse the model response using the output model."""
     from agno.agent._messages import get_messages_for_output_model
     from agno.utils.events import (
@@ -719,16 +720,19 @@ async def agenerate_response_with_output_model_stream(
         messages=messages_for_output_model, run_response=run_response
     )
 
-    async for model_response_event in model_response_stream:
-        for event in handle_model_response_chunk(
-            agent,
-            session=session,
-            run_response=run_response,
-            model_response=model_response,
-            model_response_event=model_response_event,
-            stream_events=stream_events,
-        ):
-            yield event
+    try:
+        async for model_response_event in model_response_stream:
+            for event in handle_model_response_chunk(
+                agent,
+                session=session,
+                run_response=run_response,
+                model_response=model_response,
+                model_response_event=model_response_event,
+                stream_events=stream_events,
+            ):
+                yield event
+    finally:
+        await model_response_stream.aclose()
 
     if stream_events:
         yield handle_event(
@@ -1188,7 +1192,7 @@ async def ahandle_model_response_stream(
     stream_events: bool = False,
     session_state: Optional[Dict[str, Any]] = None,
     run_context: Optional[RunContext] = None,
-) -> AsyncIterator[RunOutputEvent]:
+) -> AsyncGenerator[RunOutputEvent, None]:
     from agno.agent._messages import _arecompact_after_overflow
 
     agent.model = cast(Model, agent.model)
@@ -1233,84 +1237,87 @@ async def ahandle_model_response_stream(
         ),
     )  # type: ignore
 
-    async for model_response_event in model_response_stream:  # type: ignore
-        # Handle LLM request events and compression events from ModelResponse
-        if isinstance(model_response_event, ModelResponse):
-            if model_response_event.event == ModelResponseEvent.model_request_started.value:
-                if stream_events:
-                    yield handle_event(  # type: ignore
-                        create_model_request_started_event(
-                            from_run_response=run_response,
-                            model=agent.model.id,
-                            model_provider=agent.model.provider,
-                        ),
-                        run_response,
-                        events_to_skip=agent.events_to_skip,  # type: ignore
-                        store_events=agent.store_events,
-                    )
-                continue
+    try:
+        async for model_response_event in model_response_stream:  # type: ignore
+            # Handle LLM request events and compression events from ModelResponse
+            if isinstance(model_response_event, ModelResponse):
+                if model_response_event.event == ModelResponseEvent.model_request_started.value:
+                    if stream_events:
+                        yield handle_event(  # type: ignore
+                            create_model_request_started_event(
+                                from_run_response=run_response,
+                                model=agent.model.id,
+                                model_provider=agent.model.provider,
+                            ),
+                            run_response,
+                            events_to_skip=agent.events_to_skip,  # type: ignore
+                            store_events=agent.store_events,
+                        )
+                    continue
 
-            if model_response_event.event == ModelResponseEvent.model_request_completed.value:
-                if stream_events:
-                    yield handle_event(  # type: ignore
-                        create_model_request_completed_event(
-                            from_run_response=run_response,
-                            model=agent.model.id,
-                            model_provider=agent.model.provider,
-                            input_tokens=model_response_event.input_tokens,
-                            output_tokens=model_response_event.output_tokens,
-                            total_tokens=model_response_event.total_tokens,
-                            time_to_first_token=model_response_event.time_to_first_token,
-                            reasoning_tokens=model_response_event.reasoning_tokens,
-                            cache_read_tokens=model_response_event.cache_read_tokens,
-                            cache_write_tokens=model_response_event.cache_write_tokens,
-                        ),
-                        run_response,
-                        events_to_skip=agent.events_to_skip,  # type: ignore
-                        store_events=agent.store_events,
-                    )
-                continue
+                if model_response_event.event == ModelResponseEvent.model_request_completed.value:
+                    if stream_events:
+                        yield handle_event(  # type: ignore
+                            create_model_request_completed_event(
+                                from_run_response=run_response,
+                                model=agent.model.id,
+                                model_provider=agent.model.provider,
+                                input_tokens=model_response_event.input_tokens,
+                                output_tokens=model_response_event.output_tokens,
+                                total_tokens=model_response_event.total_tokens,
+                                time_to_first_token=model_response_event.time_to_first_token,
+                                reasoning_tokens=model_response_event.reasoning_tokens,
+                                cache_read_tokens=model_response_event.cache_read_tokens,
+                                cache_write_tokens=model_response_event.cache_write_tokens,
+                            ),
+                            run_response,
+                            events_to_skip=agent.events_to_skip,  # type: ignore
+                            store_events=agent.store_events,
+                        )
+                    continue
 
-            # Handle compression events
-            if model_response_event.event == ModelResponseEvent.compression_started.value:
-                if stream_events:
-                    yield handle_event(  # type: ignore
-                        create_compression_started_event(from_run_response=run_response),
-                        run_response,
-                        events_to_skip=agent.events_to_skip,  # type: ignore
-                        store_events=agent.store_events,
-                    )
-                continue
+                # Handle compression events
+                if model_response_event.event == ModelResponseEvent.compression_started.value:
+                    if stream_events:
+                        yield handle_event(  # type: ignore
+                            create_compression_started_event(from_run_response=run_response),
+                            run_response,
+                            events_to_skip=agent.events_to_skip,  # type: ignore
+                            store_events=agent.store_events,
+                        )
+                    continue
 
-            if model_response_event.event == ModelResponseEvent.compression_completed.value:
-                if stream_events:
-                    stats = model_response_event.compression_stats or {}
-                    yield handle_event(  # type: ignore
-                        create_compression_completed_event(
-                            from_run_response=run_response,
-                            tool_results_compressed=stats.get("tool_results_compressed"),
-                            original_size=stats.get("original_size"),
-                            compressed_size=stats.get("compressed_size"),
-                        ),
-                        run_response,
-                        events_to_skip=agent.events_to_skip,  # type: ignore
-                        store_events=agent.store_events,
-                    )
-                continue
+                if model_response_event.event == ModelResponseEvent.compression_completed.value:
+                    if stream_events:
+                        stats = model_response_event.compression_stats or {}
+                        yield handle_event(  # type: ignore
+                            create_compression_completed_event(
+                                from_run_response=run_response,
+                                tool_results_compressed=stats.get("tool_results_compressed"),
+                                original_size=stats.get("original_size"),
+                                compressed_size=stats.get("compressed_size"),
+                            ),
+                            run_response,
+                            events_to_skip=agent.events_to_skip,  # type: ignore
+                            store_events=agent.store_events,
+                        )
+                    continue
 
-        for event in handle_model_response_chunk(
-            agent,
-            session=session,
-            run_response=run_response,
-            model_response=model_response,
-            model_response_event=model_response_event,
-            reasoning_state=reasoning_state,
-            parse_structured_output=should_parse_structured_output,
-            stream_events=stream_events,
-            session_state=session_state,
-            run_context=run_context,
-        ):
-            yield event
+            for event in handle_model_response_chunk(
+                agent,
+                session=session,
+                run_response=run_response,
+                model_response=model_response,
+                model_response_event=model_response_event,
+                reasoning_state=reasoning_state,
+                parse_structured_output=should_parse_structured_output,
+                stream_events=stream_events,
+                session_state=session_state,
+                run_context=run_context,
+            ):
+                yield event
+    finally:
+        await model_response_stream.aclose()
 
     # Update RunOutput
     # Build a list of messages that should be added to the RunOutput

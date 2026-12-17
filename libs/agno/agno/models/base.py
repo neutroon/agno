@@ -10,6 +10,7 @@ from types import AsyncGeneratorType, GeneratorType
 from typing import (
     TYPE_CHECKING,
     Any,
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -93,6 +94,8 @@ class MessageData:
     response_file: Optional[File] = None
 
     response_metrics: Optional[MessageMetrics] = None
+    # Whether the provider reported usage in any chunk; response_metrics is created up front for its timer
+    usage_received: bool = False
 
     # Data from the provider that we might need on subsequent messages
     response_provider_data: Optional[Dict[str, Any]] = None
@@ -365,6 +368,7 @@ class Model(ABC):
                     )
 
                     sleep(delay)
+                    self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
                 else:
                     if self.retries > 0:
                         log_error(f"Model provider error after {self.retries + 1} attempts: {str(e)}")
@@ -382,6 +386,7 @@ class Model(ABC):
 
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
+                self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
 
                 yield from self._invoke_stream_with_retry(stream_data=stream_data, **kwargs, retry_with_guidance=True)
                 return  # Success, exit after regeneration
@@ -423,6 +428,7 @@ class Model(ABC):
                     )
 
                     await asyncio.sleep(delay)
+                    self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
                 else:
                     if self.retries > 0:
                         log_error(f"Model provider error after {self.retries + 1} attempts: {str(e)}")
@@ -440,6 +446,7 @@ class Model(ABC):
 
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
+                self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
 
                 async for response in self._ainvoke_stream_with_retry(
                     stream_data=stream_data, **kwargs, retry_with_guidance=True
@@ -449,6 +456,30 @@ class Model(ABC):
 
         # If we've exhausted all retries, raise the last exception
         raise last_exception  # type: ignore
+
+    def _end_failed_stream_attempt(
+        self, stream_data: Optional[MessageData], run_response: Optional[Union[RunOutput, TeamRunOutput]]
+    ) -> None:
+        """Count a failed streamed attempt that is about to be retried as its own request.
+
+        Each attempt is a separate provider request, billed on its own. When the run's metrics are
+        counted, the usage the attempt reported before it failed is logged there as its own call (it
+        produced no message), and the next attempt starts its usage and its timer afresh. A request
+        that reported no usage is not counted. Without run metrics nothing is logged here, so the
+        stream data is left as it is: the attempts' usage adds up in it and reaches the assistant
+        message's metrics, as before, and is counted there once.
+        """
+        if stream_data is None or run_response is None or run_response.metrics is None:
+            return
+        usage = stream_data.response_metrics if stream_data.usage_received else None
+        if usage is not None:
+            from agno.metrics import accumulate_model_metrics
+
+            usage.stop_timer()
+            accumulate_model_metrics(ModelResponse(response_usage=usage), self, self.model_type, run_response.metrics)
+        stream_data.usage_received = False
+        stream_data.response_metrics = MessageMetrics()
+        stream_data.response_metrics.start_timer()
 
     def to_dict(self) -> Dict[str, Any]:
         fields = {"name", "id", "provider"}
@@ -1513,12 +1544,14 @@ class Model(ABC):
                     # The model that answered this call, which a fallback may have replaced
                     assistant_message.model = self.id
                     assistant_message.model_provider = self.get_provider()
-                    # Accumulate metrics for this streamed iteration (also on cancel)
-                    if run_response is not None and assistant_message.metrics is not None:
+                    # Accumulate metrics for this streamed iteration (also on an error or a cancel)
+                    # Only when the provider reported usage, as for a request that is not streamed
+                    _streamed_usage = self._streamed_usage(stream_data)
+                    if run_response is not None and _streamed_usage is not None:
                         from agno.metrics import accumulate_model_metrics
 
                         _stream_model_response = ModelResponse()
-                        _stream_model_response.response_usage = assistant_message.metrics
+                        _stream_model_response.response_usage = _streamed_usage
                         accumulate_model_metrics(
                             _stream_model_response,
                             self,
@@ -1720,7 +1753,7 @@ class Model(ABC):
         compression_manager: Optional["CompressionManager"] = None,
         result_store: Optional["ResultStore"] = None,
         after_tool_results: Optional[Callable[["ModelResponse"], Awaitable[None]]] = None,
-    ) -> AsyncIterator[Union[ModelResponse, RunOutputEvent, TeamRunOutputEvent]]:
+    ) -> AsyncGenerator[Union[ModelResponse, RunOutputEvent, TeamRunOutputEvent], None]:
         """
         Generate an asynchronous streaming response from the model.
 
@@ -1811,12 +1844,14 @@ class Model(ABC):
                     # The model that answered this call, which a fallback may have replaced
                     assistant_message.model = self.id
                     assistant_message.model_provider = self.get_provider()
-                    # Accumulate metrics for this streamed iteration (also on cancel)
-                    if run_response is not None and assistant_message.metrics is not None:
+                    # Accumulate metrics for this streamed iteration (also on an error or a cancel)
+                    # Only when the provider reported usage, as for a request that is not streamed
+                    _streamed_usage = self._streamed_usage(stream_data)
+                    if run_response is not None and _streamed_usage is not None:
                         from agno.metrics import accumulate_model_metrics
 
                         _stream_model_response = ModelResponse()
-                        _stream_model_response.response_usage = assistant_message.metrics
+                        _stream_model_response.response_usage = _streamed_usage
                         accumulate_model_metrics(
                             _stream_model_response,
                             self,
@@ -1969,6 +2004,20 @@ class Model(ABC):
         if self.cache_response and cache_key and streaming_responses:
             self._save_streaming_responses_to_cache(cache_key, streaming_responses)
 
+    @staticmethod
+    def _streamed_usage(stream_data: MessageData) -> Optional[MessageMetrics]:
+        """The usage a streamed request reported, however its stream ended, or None if it reported none.
+
+        The usage is read from the stream data, where it is summed as chunks arrive: a stream stopped
+        part-way (an error, a cancel, a disconnect) never copies it to its assistant message. A request
+        that failed before any usage chunk (a rate limit, a context overflow) reported no usage, and
+        is not counted, as a request that is not streamed is not counted without usage. A reported
+        zero is still usage.
+        """
+        if not stream_data.usage_received:
+            return None
+        return stream_data.response_metrics
+
     def _populate_assistant_message_from_stream_data(
         self, assistant_message: Message, stream_data: MessageData
     ) -> None:
@@ -2021,6 +2070,7 @@ class Model(ABC):
                 # Initialize if not already initialized (shouldn't happen, but safety check)
                 stream_data.response_metrics = MessageMetrics()
                 stream_data.response_metrics.start_timer()
+            stream_data.usage_received = True
             # Update Metrics with usage data from response
             usage = model_response_delta.response_usage
             # Use in-place addition to preserve timer automatically
