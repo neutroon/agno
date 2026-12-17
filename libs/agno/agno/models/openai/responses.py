@@ -1555,6 +1555,14 @@ class OpenAIResponses(Model):
             if stream_event.response.usage is not None:
                 model_response.response_usage = self._get_metrics(stream_event.response.usage)
 
+        # A response that ends incomplete (max_output_tokens, a content filter) or failed is billed
+        # for the usage it reports on that terminal event, as a completed one is
+        elif stream_event.type in ("response.incomplete", "response.failed"):
+            model_response = ModelResponse()
+            usage = getattr(getattr(stream_event, "response", None), "usage", None)
+            if usage is not None:
+                model_response.response_usage = self._get_metrics(usage)
+
         return model_response, tool_use
 
     def _get_metrics(self, response_usage: ResponseUsage) -> MessageMetrics:

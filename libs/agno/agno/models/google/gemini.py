@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from agno.exceptions import ModelProviderError
 from agno.media import Audio, File, Image, Video
-from agno.metrics import MessageMetrics
+from agno.metrics import MessageMetrics, StreamedUsage
 from agno.models.base import Model, RetryableModelProviderError
 from agno.models.google.utils import MALFORMED_FUNCTION_CALL_GUIDANCE, GeminiFinishReason, get_mime_type
 from agno.models.message import Citations, Message, UrlCitation
@@ -639,12 +639,13 @@ class Gemini(Model):
         )
         try:
             assistant_message.metrics.start_timer()
+            usage = StreamedUsage()
             for response in self.get_client().models.generate_content_stream(
                 model=self.id,
                 contents=formatted_messages,
                 **request_kwargs,
             ):
-                yield self._parse_provider_response_delta(response, retry_with_guidance=retry_with_guidance)
+                yield from self._with_streamed_usage(response, usage, retry_with_guidance=retry_with_guidance)
 
             # If we were retrying the invoke with guidance, remove the guidance message
             if retry_with_guidance is True:
@@ -761,8 +762,10 @@ class Gemini(Model):
                 contents=formatted_messages,
                 **request_kwargs,
             )
+            usage = StreamedUsage()
             async for chunk in async_stream:
-                yield self._parse_provider_response_delta(chunk, retry_with_guidance=retry_with_guidance)
+                for model_response in self._with_streamed_usage(chunk, usage, retry_with_guidance=retry_with_guidance):
+                    yield model_response
 
             # If we were retrying the invoke with guidance, remove the guidance message
             if retry_with_guidance is True:
@@ -1591,6 +1594,27 @@ class Gemini(Model):
         setattr(new_instance, "client", None)
 
         return new_instance
+
+    def _with_streamed_usage(
+        self, response: GenerateContentResponse, usage: StreamedUsage, retry_with_guidance: bool = False
+    ) -> Iterator[ModelResponse]:
+        """Parse a stream chunk, with the usage it adds to what the request reported before it.
+
+        Gemini reports the usage so far on its chunks. With collect_metrics_on_completion (the
+        default) only the final chunk's was counted, so a stream cut off part-way counted nothing;
+        each chunk's report is now read and sent on as what it adds to the reports before it, which
+        adds up to the final chunk's usage for a whole stream. Without it, each chunk's usage is
+        summed as reported, as before. The usage is read before the chunk is parsed, so a chunk whose
+        parse raises (a malformed function call retried with guidance) is still counted
+        (Model._parsed_with_usage).
+        """
+        increment: Optional[MessageMetrics] = None
+        if self.collect_metrics_on_completion and getattr(response, "usage_metadata", None) is not None:
+            increment = usage.increment(self._get_metrics(response.usage_metadata))  # type: ignore[arg-type]
+        return self._parsed_with_usage(
+            increment,
+            lambda: self._parse_provider_response_delta(response, retry_with_guidance=retry_with_guidance),
+        )
 
     def _should_collect_metrics(self, response: GenerateContentResponse, candidate: Any) -> bool:
         """
