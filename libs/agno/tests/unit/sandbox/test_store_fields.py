@@ -33,3 +33,17 @@ def test_bindings_table_round_trips_through_the_stored_db_config():
         stored = adapter(db_url=url, sandbox_table="explicit").to_dict()
         assert stored["sandbox_table"] == "explicit"
         assert adapter.from_dict(stored).sandbox_table_name == "explicit"
+
+
+def test_committed_and_stopped_runs_keep_the_per_call_usage_log():
+    # Commit merges _RUNTIME_RUN_FIELDS from the runtime's run and stop copies its metrics, both as
+    # the stored dict, so the per-call log travels with the metrics on either path.
+    from agno.metrics import ModelCall, RunMetrics
+
+    assert "metrics" in _RUNTIME_RUN_FIELDS
+    metrics = RunMetrics(input_tokens=3, output_tokens=2, total_tokens=5)
+    metrics.calls = [ModelCall(model_type="model", call_id="c1", input_tokens=3, output_tokens=2, total_tokens=5)]
+    stored = RunOutput(run_id="r", metrics=metrics).to_dict()
+    restored = RunOutput.from_dict(stored)
+    assert restored.metrics is not None and restored.metrics.calls is not None
+    assert [(c.call_id, c.input_tokens, c.output_tokens) for c in restored.metrics.calls] == [("c1", 3, 2)]
