@@ -3,6 +3,7 @@ from dataclasses import fields as dc_fields
 from enum import Enum
 from time import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from uuid import uuid4
 
 from agno.utils.timer import Timer
 
@@ -105,6 +106,59 @@ class ModelMetrics(BaseMetrics):
     def from_dict(cls, data: Dict[str, Any]) -> "ModelMetrics":
         valid = {f.name for f in dc_fields(cls)}
         return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+# ---------------------------------------------------------------------------
+# Model Calls
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ModelCall(ModelMetrics):
+    """The usage of one provider request, as counted into a run's metrics.
+
+    RunMetrics.calls holds one per request whose usage is counted, appended where it is counted
+    (accumulate_model_metrics), so a run's calls add up to its details for every model type,
+    whatever the run later does with its messages.
+
+    call_id is the id of the assistant message the request produced, when it produced one, and
+    a new id otherwise; message_id is that message's id, when there is one.
+    """
+
+    model_type: str = ""
+    call_id: str = ""
+    message_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        metrics_dict = asdict(self)
+        return {
+            k: v
+            for k, v in metrics_dict.items()
+            if v is not None and (not isinstance(v, int) or v != 0) and (not isinstance(v, dict) or len(v) > 0)
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ModelCall":
+        valid = {f.name for f in dc_fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+    def copy(self, model_type: Optional[str] = None) -> "ModelCall":
+        """A copy of this call, under another model type if given."""
+        call = ModelCall.from_dict(self.to_dict())
+        if model_type is not None:
+            call.model_type = model_type
+        return call
+
+
+def _copy_calls(calls: Optional[List[ModelCall]], prefix: Optional[str] = None) -> List[ModelCall]:
+    """Copies of calls, their model types prefixed as their details are (accumulate_eval_metrics)."""
+    copies = []
+    for call in calls or []:
+        model_type = call.model_type
+        if prefix is not None and not model_type.startswith(f"{prefix}_"):
+            model_type = f"{prefix}_{model_type}"
+        copies.append(call.copy(model_type))
+    return copies
 
 
 # ---------------------------------------------------------------------------
@@ -295,9 +349,15 @@ class RunMetrics(BaseMetrics):
     # Any additional metrics (e.g., eval_duration)
     additional_metrics: Optional[Dict[str, Any]] = None
 
+    # One entry per provider request whose usage is counted, in the order counted. Append-only: the
+    # calls add up to details for every model type. Not carried into session metrics.
+    calls: Optional[List[ModelCall]] = None
+
     def to_dict(self) -> Dict[str, Any]:
+        calls = [call.to_dict() for call in self.calls or []]
         metrics_dict = asdict(self)
         metrics_dict.pop("timer", None)
+        metrics_dict["calls"] = calls
         # Convert details dicts properly
         if metrics_dict.get("details") is not None:
             details_dict = {}
@@ -332,6 +392,10 @@ class RunMetrics(BaseMetrics):
                     for model_metric in model_metrics_list
                 ]
             filtered["details"] = converted_details
+        if filtered.get("calls") is not None:
+            filtered["calls"] = [
+                ModelCall.from_dict(call) if isinstance(call, dict) else call for call in filtered["calls"]
+            ] or None
         return cls(**filtered)
 
     def __add__(self, other: "RunMetrics") -> "RunMetrics":
@@ -369,6 +433,10 @@ class RunMetrics(BaseMetrics):
                                 lookup[model_type][key] = ModelMetrics.from_dict(mm.to_dict())
 
             result.details = {model_type: list(entries.values()) for model_type, entries in lookup.items()}
+
+        # The calls of both, so they still add up to the merged details
+        calls = _copy_calls(self.calls) + _copy_calls(getattr(other, "calls", None))
+        result.calls = calls or None
 
         # Sum durations
         self_duration = self.duration
@@ -651,12 +719,14 @@ def accumulate_model_metrics(
     model: "Model",
     model_type: "Union[ModelType, str]",
     run_metrics: Optional[RunMetrics] = None,
+    message_id: Optional[str] = None,
 ) -> None:
     """Accumulate metrics from a model response into run_metrics.
 
     Finds or creates a ModelMetrics entry in details[model_type] by (provider, id).
     Sums tokens into the existing entry if found, otherwise creates a new one.
-    Also accumulates top-level token counts and cost.
+    Also accumulates top-level token counts and cost, and logs the request in run_metrics.calls,
+    identified by message_id, the id of the assistant message it produced, when there is one.
     """
     if run_metrics is None or model_response.response_usage is None:
         return
@@ -712,6 +782,30 @@ def accumulate_model_metrics(
         else:
             entries.append(model_metrics)
 
+    # Log the request: the calls add up to details by construction
+    if metrics.calls is None:
+        metrics.calls = []
+    metrics.calls.append(
+        ModelCall(
+            model_type=_model_type_key,
+            call_id=message_id or str(uuid4()),
+            message_id=message_id,
+            id=model_id,
+            provider=model_provider,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            audio_input_tokens=audio_input_tokens,
+            audio_output_tokens=audio_output_tokens,
+            audio_total_tokens=audio_total_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cost=usage.cost,
+            provider_metrics=dict(usage.provider_metrics) if usage.provider_metrics else None,
+        )
+    )
+
     # Accumulate top-level token counts
     metrics.input_tokens += input_tokens
     metrics.output_tokens += output_tokens
@@ -742,7 +836,9 @@ def accumulate_tool_loop_metrics(
 
     for message in messages:
         if message.role == "assistant" and message.metrics.total_tokens:
-            accumulate_model_metrics(ModelResponse(response_usage=message.metrics), model, model_type, run_metrics)
+            accumulate_model_metrics(
+                ModelResponse(response_usage=message.metrics), model, model_type, run_metrics, message_id=message.id
+            )
 
 
 def accumulate_eval_metrics(
@@ -777,6 +873,8 @@ def accumulate_eval_metrics(
                         break
                 if not found:
                     run_metrics.details[prefixed_key].append(ModelMetrics.from_dict(mm.to_dict()))
+    if eval_metrics.calls:
+        run_metrics.calls = (run_metrics.calls or []) + _copy_calls(eval_metrics.calls, prefix)
 
     # Accumulate top-level token counts
     run_metrics.input_tokens += eval_metrics.input_tokens
@@ -852,6 +950,8 @@ def merge_background_metrics(
                             break
                     if not found:
                         metrics.details[model_type].append(ModelMetrics.from_dict(mm.to_dict()))
+        if bg_metrics.calls:
+            metrics.calls = (metrics.calls or []) + _copy_calls(bg_metrics.calls)
 
         # Merge additional_metrics (sum numeric values, keep latest for others)
         if bg_metrics.additional_metrics:

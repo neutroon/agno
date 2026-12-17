@@ -767,7 +767,9 @@ class Model(ABC):
             if run_response is not None and model_response.response_usage is not None:
                 from agno.metrics import accumulate_model_metrics
 
-                accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
+                accumulate_model_metrics(
+                    model_response, self, self.model_type, run_response.metrics, message_id=assistant_message.id
+                )
 
             # Add assistant message to messages
             messages.append(assistant_message)
@@ -1000,7 +1002,9 @@ class Model(ABC):
             if run_response is not None and model_response.response_usage is not None:
                 from agno.metrics import accumulate_model_metrics
 
-                accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
+                accumulate_model_metrics(
+                    model_response, self, self.model_type, run_response.metrics, message_id=assistant_message.id
+                )
 
             # Add assistant message to messages
             messages.append(assistant_message)
@@ -1489,6 +1493,7 @@ class Model(ABC):
                 # Initialize assistant_message.metrics for provider invoke_stream calls
                 self._ensure_message_metrics_initialized(assistant_message)
                 # Generate response
+                stream_completed = False
                 try:
                     for response in self.process_response_stream(
                         messages=messages,
@@ -1503,6 +1508,7 @@ class Model(ABC):
                         if self.cache_response and isinstance(response, ModelResponse):
                             streaming_responses.append(response)
                         yield response
+                    stream_completed = True
                 finally:
                     # The model that answered this call, which a fallback may have replaced
                     assistant_message.model = self.id
@@ -1513,7 +1519,13 @@ class Model(ABC):
 
                         _stream_model_response = ModelResponse()
                         _stream_model_response.response_usage = assistant_message.metrics
-                        accumulate_model_metrics(_stream_model_response, self, self.model_type, run_response.metrics)
+                        accumulate_model_metrics(
+                            _stream_model_response,
+                            self,
+                            self.model_type,
+                            run_response.metrics,
+                            message_id=assistant_message.id if stream_completed else None,
+                        )
 
             else:
                 # Initialize message metrics and start timer before model call
@@ -1535,7 +1547,9 @@ class Model(ABC):
                 if run_response is not None and model_response.response_usage is not None:
                     from agno.metrics import accumulate_model_metrics
 
-                    accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
+                    accumulate_model_metrics(
+                        model_response, self, self.model_type, run_response.metrics, message_id=assistant_message.id
+                    )
                 if self.cache_response:
                     streaming_responses.append(model_response)
                 yield model_response
@@ -1777,6 +1791,7 @@ class Model(ABC):
                 # Initialize assistant_message.metrics for provider ainvoke_stream calls
                 self._ensure_message_metrics_initialized(assistant_message)
                 # Generate response
+                stream_completed = False
                 try:
                     async for model_response_delta in self.aprocess_response_stream(
                         messages=messages,
@@ -1791,6 +1806,7 @@ class Model(ABC):
                         if self.cache_response and isinstance(model_response_delta, ModelResponse):
                             streaming_responses.append(model_response_delta)
                         yield model_response_delta
+                    stream_completed = True
                 finally:
                     # The model that answered this call, which a fallback may have replaced
                     assistant_message.model = self.id
@@ -1801,7 +1817,13 @@ class Model(ABC):
 
                         _stream_model_response = ModelResponse()
                         _stream_model_response.response_usage = assistant_message.metrics
-                        accumulate_model_metrics(_stream_model_response, self, self.model_type, run_response.metrics)
+                        accumulate_model_metrics(
+                            _stream_model_response,
+                            self,
+                            self.model_type,
+                            run_response.metrics,
+                            message_id=assistant_message.id if stream_completed else None,
+                        )
 
             else:
                 # Initialize message metrics and start timer before model call
@@ -1823,7 +1845,9 @@ class Model(ABC):
                 if run_response is not None and model_response.response_usage is not None:
                     from agno.metrics import accumulate_model_metrics
 
-                    accumulate_model_metrics(model_response, self, self.model_type, run_response.metrics)
+                    accumulate_model_metrics(
+                        model_response, self, self.model_type, run_response.metrics, message_id=assistant_message.id
+                    )
                 if self.cache_response:
                     streaming_responses.append(model_response)
                 yield model_response
