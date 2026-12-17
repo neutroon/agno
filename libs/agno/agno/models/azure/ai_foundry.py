@@ -221,7 +221,12 @@ class AzureAIFoundry(Model):
             )
             assistant_message.metrics.stop_timer()
 
-            model_response = self._parse_provider_response(provider_response, response_format=response_format)
+            model_response = self._parse_counting_usage(
+                self._get_metrics(provider_response.usage) if provider_response.usage is not None else None,
+                lambda: self._parse_provider_response(provider_response, response_format=response_format),  # type: ignore
+                assistant_message=assistant_message,
+                run_response=run_response,
+            )
 
             return model_response
 
@@ -259,7 +264,12 @@ class AzureAIFoundry(Model):
             )
             assistant_message.metrics.stop_timer()
 
-            model_response = self._parse_provider_response(provider_response, response_format=response_format)  # type: ignore
+            model_response = self._parse_counting_usage(
+                self._get_metrics(provider_response.usage) if provider_response.usage is not None else None,
+                lambda: self._parse_provider_response(provider_response, response_format=response_format),  # type: ignore
+                assistant_message=assistant_message,
+                run_response=run_response,
+            )
 
             return model_response
 
