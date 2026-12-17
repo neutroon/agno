@@ -381,6 +381,27 @@ class Model(ABC):
                     yield response
                 return  # Success, exit after regeneration
 
+    @staticmethod
+    def _parsed_with_usage(
+        usage: Optional[MessageMetrics], parse: Callable[[], ModelResponse]
+    ) -> Iterator[ModelResponse]:
+        """A stream chunk's parsed response, with the usage read from the raw chunk before it was parsed.
+
+        A provider's stream loop reads a chunk's usage first and parses the chunk here, so a parser
+        that raises (a retry with guidance, a chunk it cannot read) cannot drop usage the provider
+        sent: the usage is yielded on its own response, and counted, before the error propagates.
+        Without usage, the parsed response is yielded as the parser made it.
+        """
+        try:
+            model_response = parse()
+        except Exception:
+            if usage is not None:
+                yield ModelResponse(response_usage=usage)
+            raise
+        if usage is not None:
+            model_response.response_usage = usage
+        yield model_response
+
     def _end_failed_stream_attempt(
         self, stream_data: Optional[MessageData], run_response: Optional[Union[RunOutput, TeamRunOutput]]
     ) -> None:
