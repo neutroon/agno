@@ -2761,7 +2761,7 @@ async def _arun_tasks_stream(
             run_messages.messages = accumulated_messages
 
             if team.output_model is None:
-                async for event in _ahandle_model_response_stream(
+                model_events = _ahandle_model_response_stream(
                     team,
                     session=team_session,
                     run_response=run_response,
@@ -2771,44 +2771,56 @@ async def _arun_tasks_stream(
                     stream_events=stream_events,
                     session_state=run_context.session_state,
                     run_context=run_context,
-                ):
-                    if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                        await araise_if_cancelled(run_response.run_id)  # type: ignore
-                    yield event
-            else:
-                async for event in _ahandle_model_response_stream(
-                    team,
-                    session=team_session,
-                    run_response=run_response,
-                    run_messages=run_messages,
-                    tools=_tools,
-                    response_format=response_format,
-                    stream_events=stream_events,
-                    session_state=run_context.session_state,
-                    run_context=run_context,
-                ):
-                    if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                        await araise_if_cancelled(run_response.run_id)  # type: ignore
-                    from agno.run.team import IntermediateRunContentEvent, RunContentEvent
-
-                    if isinstance(event, RunContentEvent):
-                        if stream_events:
-                            yield IntermediateRunContentEvent(
-                                content=event.content,
-                                content_type=event.content_type,
-                            )
-                    else:
+                )
+                try:
+                    async for event in model_events:
+                        if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                            await araise_if_cancelled(run_response.run_id)  # type: ignore
                         yield event
+                finally:
+                    await model_events.aclose()
+            else:
+                model_events = _ahandle_model_response_stream(
+                    team,
+                    session=team_session,
+                    run_response=run_response,
+                    run_messages=run_messages,
+                    tools=_tools,
+                    response_format=response_format,
+                    stream_events=stream_events,
+                    session_state=run_context.session_state,
+                    run_context=run_context,
+                )
+                try:
+                    async for event in model_events:
+                        if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                            await araise_if_cancelled(run_response.run_id)  # type: ignore
+                        from agno.run.team import IntermediateRunContentEvent, RunContentEvent
 
-                async for event in agenerate_response_with_output_model_stream(
+                        if isinstance(event, RunContentEvent):
+                            if stream_events:
+                                yield IntermediateRunContentEvent(
+                                    content=event.content,
+                                    content_type=event.content_type,
+                                )
+                        else:
+                            yield event
+                finally:
+                    await model_events.aclose()
+
+                output_events = agenerate_response_with_output_model_stream(
                     team,
                     session=team_session,
                     run_response=run_response,
                     run_messages=run_messages,
                     stream_events=stream_events,
-                ):
-                    await araise_if_cancelled(run_response.run_id)  # type: ignore
-                    yield event
+                )
+                try:
+                    async for event in output_events:
+                        await araise_if_cancelled(run_response.run_id)  # type: ignore
+                        yield event
+                finally:
+                    await output_events.aclose()
 
             await araise_if_cancelled(run_response.run_id)  # type: ignore
 
@@ -3916,7 +3928,7 @@ async def _arun_stream(
 
                 # 6. Get a response from the model
                 if team.output_model is None:
-                    async for event in _ahandle_model_response_stream(
+                    model_events = _ahandle_model_response_stream(
                         team,
                         session=team_session,
                         run_response=run_response,
@@ -3926,44 +3938,56 @@ async def _arun_stream(
                         stream_events=stream_events,
                         session_state=run_context.session_state,
                         run_context=run_context,
-                    ):
-                        if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                            await araise_if_cancelled(run_response.run_id)  # type: ignore
-                        yield event
-                else:
-                    async for event in _ahandle_model_response_stream(
-                        team,
-                        session=team_session,
-                        run_response=run_response,
-                        run_messages=run_messages,
-                        tools=_tools,
-                        response_format=response_format,
-                        stream_events=stream_events,
-                        session_state=run_context.session_state,
-                        run_context=run_context,
-                    ):
-                        if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                            await araise_if_cancelled(run_response.run_id)  # type: ignore
-                        from agno.run.team import IntermediateRunContentEvent, RunContentEvent
-
-                        if isinstance(event, RunContentEvent):
-                            if stream_events:
-                                yield IntermediateRunContentEvent(
-                                    content=event.content,
-                                    content_type=event.content_type,
-                                )
-                        else:
+                    )
+                    try:
+                        async for event in model_events:
+                            if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                                await araise_if_cancelled(run_response.run_id)  # type: ignore
                             yield event
+                    finally:
+                        await model_events.aclose()
+                else:
+                    model_events = _ahandle_model_response_stream(
+                        team,
+                        session=team_session,
+                        run_response=run_response,
+                        run_messages=run_messages,
+                        tools=_tools,
+                        response_format=response_format,
+                        stream_events=stream_events,
+                        session_state=run_context.session_state,
+                        run_context=run_context,
+                    )
+                    try:
+                        async for event in model_events:
+                            if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                                await araise_if_cancelled(run_response.run_id)  # type: ignore
+                            from agno.run.team import IntermediateRunContentEvent, RunContentEvent
 
-                    async for event in agenerate_response_with_output_model_stream(
+                            if isinstance(event, RunContentEvent):
+                                if stream_events:
+                                    yield IntermediateRunContentEvent(
+                                        content=event.content,
+                                        content_type=event.content_type,
+                                    )
+                            else:
+                                yield event
+                    finally:
+                        await model_events.aclose()
+
+                    output_events = agenerate_response_with_output_model_stream(
                         team,
                         session=team_session,
                         run_response=run_response,
                         run_messages=run_messages,
                         stream_events=stream_events,
-                    ):
-                        await araise_if_cancelled(run_response.run_id)  # type: ignore
-                        yield event
+                    )
+                    try:
+                        async for event in output_events:
+                            await araise_if_cancelled(run_response.run_id)  # type: ignore
+                            yield event
+                    finally:
+                        await output_events.aclose()
 
                 # Check for cancellation after model processing
                 await araise_if_cancelled(run_response.run_id)  # type: ignore
@@ -10409,7 +10433,7 @@ async def _acontinue_run_stream(
 
                     # Stream model response
                     if team.output_model is None:
-                        async for event in _ahandle_model_response_stream(
+                        model_events = _ahandle_model_response_stream(
                             team,
                             session=team_session,
                             run_response=run_response,
@@ -10419,14 +10443,18 @@ async def _acontinue_run_stream(
                             stream_events=stream_events,
                             session_state=run_context.session_state,
                             run_context=run_context,
-                        ):
-                            if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                                await araise_if_cancelled(run_response.run_id)  # type: ignore
-                            yield event
+                        )
+                        try:
+                            async for event in model_events:
+                                if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                                    await araise_if_cancelled(run_response.run_id)  # type: ignore
+                                yield event
+                        finally:
+                            await model_events.aclose()
                     else:
                         from agno.run.team import IntermediateRunContentEvent, RunContentEvent
 
-                        async for event in _ahandle_model_response_stream(
+                        model_events = _ahandle_model_response_stream(
                             team,
                             session=team_session,
                             run_response=run_response,
@@ -10436,27 +10464,35 @@ async def _acontinue_run_stream(
                             stream_events=stream_events,
                             session_state=run_context.session_state,
                             run_context=run_context,
-                        ):
-                            if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                                await araise_if_cancelled(run_response.run_id)  # type: ignore
-                            if isinstance(event, RunContentEvent):
-                                if stream_events:
-                                    yield IntermediateRunContentEvent(
-                                        content=event.content,
-                                        content_type=event.content_type,
-                                    )
-                            else:
-                                yield event
+                        )
+                        try:
+                            async for event in model_events:
+                                if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                                    await araise_if_cancelled(run_response.run_id)  # type: ignore
+                                if isinstance(event, RunContentEvent):
+                                    if stream_events:
+                                        yield IntermediateRunContentEvent(
+                                            content=event.content,
+                                            content_type=event.content_type,
+                                        )
+                                else:
+                                    yield event
+                        finally:
+                            await model_events.aclose()
 
-                        async for event in agenerate_response_with_output_model_stream(
+                        output_events = agenerate_response_with_output_model_stream(
                             team,
                             session=team_session,
                             run_response=run_response,
                             run_messages=run_messages,
                             stream_events=stream_events,
-                        ):
-                            await araise_if_cancelled(run_response.run_id)  # type: ignore
-                            yield event
+                        )
+                        try:
+                            async for event in output_events:
+                                await araise_if_cancelled(run_response.run_id)  # type: ignore
+                                yield event
+                        finally:
+                            await output_events.aclose()
 
                     await araise_if_cancelled(run_response.run_id)  # type: ignore
 
@@ -10529,7 +10565,7 @@ async def _acontinue_run_stream(
 
                     # Stream model response
                     if team.output_model is None:
-                        async for event in _ahandle_model_response_stream(
+                        model_events = _ahandle_model_response_stream(
                             team,
                             session=team_session,
                             run_response=run_response,
@@ -10539,14 +10575,18 @@ async def _acontinue_run_stream(
                             stream_events=stream_events,
                             session_state=run_context.session_state,
                             run_context=run_context,
-                        ):
-                            if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                                await araise_if_cancelled(run_response.run_id)  # type: ignore
-                            yield event
+                        )
+                        try:
+                            async for event in model_events:
+                                if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                                    await araise_if_cancelled(run_response.run_id)  # type: ignore
+                                yield event
+                        finally:
+                            await model_events.aclose()
                     else:
                         from agno.run.team import IntermediateRunContentEvent, RunContentEvent
 
-                        async for event in _ahandle_model_response_stream(
+                        model_events = _ahandle_model_response_stream(
                             team,
                             session=team_session,
                             run_response=run_response,
@@ -10556,27 +10596,35 @@ async def _acontinue_run_stream(
                             stream_events=stream_events,
                             session_state=run_context.session_state,
                             run_context=run_context,
-                        ):
-                            if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
-                                await araise_if_cancelled(run_response.run_id)  # type: ignore
-                            if isinstance(event, RunContentEvent):
-                                if stream_events:
-                                    yield IntermediateRunContentEvent(
-                                        content=event.content,
-                                        content_type=event.content_type,
-                                    )
-                            else:
-                                yield event
+                        )
+                        try:
+                            async for event in model_events:
+                                if not isinstance(event, _MEMBER_CANCEL_BYPASS_EVENT_TYPES):
+                                    await araise_if_cancelled(run_response.run_id)  # type: ignore
+                                if isinstance(event, RunContentEvent):
+                                    if stream_events:
+                                        yield IntermediateRunContentEvent(
+                                            content=event.content,
+                                            content_type=event.content_type,
+                                        )
+                                else:
+                                    yield event
+                        finally:
+                            await model_events.aclose()
 
-                        async for event in agenerate_response_with_output_model_stream(
+                        output_events = agenerate_response_with_output_model_stream(
                             team,
                             session=team_session,
                             run_response=run_response,
                             run_messages=run_messages,
                             stream_events=stream_events,
-                        ):
-                            await araise_if_cancelled(run_response.run_id)  # type: ignore
-                            yield event
+                        )
+                        try:
+                            async for event in output_events:
+                                await araise_if_cancelled(run_response.run_id)  # type: ignore
+                                yield event
+                        finally:
+                            await output_events.aclose()
 
                     # Check for new pauses
                     if run_response.requirements and any(not req.is_resolved() for req in run_response.requirements):
