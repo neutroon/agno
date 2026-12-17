@@ -18,7 +18,7 @@ from agno.media import Audio, File, Image, Video
 from agno.metrics import MessageMetrics, StreamedUsage
 from agno.models.base import Model, RetryableModelProviderError
 from agno.models.google.utils import MALFORMED_FUNCTION_CALL_GUIDANCE, GeminiFinishReason, get_mime_type
-from agno.models.message import Citations, Message, UrlCitation
+from agno.models.message import Citations, Message, UrlCitation, union_search_queries
 from agno.models.response import ModelResponse
 from agno.run.agent import RunOutput
 from agno.tools.function import Function
@@ -587,8 +587,14 @@ class Gemini(Model):
             )
             assistant_message.metrics.stop_timer()
 
-            model_response = self._parse_provider_response(
-                provider_response, response_format=response_format, retry_with_guidance=retry_with_guidance
+            # The usage is read before the parse, which raises on a malformed function call
+            model_response = self._parse_counting_usage(
+                self._response_usage(provider_response),
+                lambda: self._parse_provider_response(
+                    provider_response, response_format=response_format, retry_with_guidance=retry_with_guidance
+                ),
+                assistant_message=assistant_message,
+                run_response=run_response,
             )
 
             # If we were retrying the invoke with guidance, remove the guidance message
@@ -639,7 +645,7 @@ class Gemini(Model):
         )
         try:
             assistant_message.metrics.start_timer()
-            usage = StreamedUsage()
+            usage = _GeminiStreamUsage(self)
             for response in self.get_client().models.generate_content_stream(
                 model=self.id,
                 contents=formatted_messages,
@@ -703,8 +709,14 @@ class Gemini(Model):
             )
             assistant_message.metrics.stop_timer()
 
-            model_response = self._parse_provider_response(
-                provider_response, response_format=response_format, retry_with_guidance=retry_with_guidance
+            # The usage is read before the parse, which raises on a malformed function call
+            model_response = self._parse_counting_usage(
+                self._response_usage(provider_response),
+                lambda: self._parse_provider_response(
+                    provider_response, response_format=response_format, retry_with_guidance=retry_with_guidance
+                ),
+                assistant_message=assistant_message,
+                run_response=run_response,
             )
 
             # If we were retrying the invoke with guidance, remove the guidance message
@@ -762,7 +774,7 @@ class Gemini(Model):
                 contents=formatted_messages,
                 **request_kwargs,
             )
-            usage = StreamedUsage()
+            usage = _GeminiStreamUsage(self)
             async for chunk in async_stream:
                 for model_response in self._with_streamed_usage(chunk, usage, retry_with_guidance=retry_with_guidance):
                     yield model_response
@@ -1400,14 +1412,13 @@ class Gemini(Model):
             if citations_urls:
                 citations.urls = citations_urls
             if web_search_queries:
-                citations.search_queries = web_search_queries
+                citations.search_queries = union_search_queries(web_search_queries)
 
             if citations_raw or citations_urls:
                 model_response.citations = citations
 
-        # Extract usage metadata if present
-        if hasattr(response, "usage_metadata") and response.usage_metadata is not None:
-            model_response.response_usage = self._get_metrics(response.usage_metadata)
+        # Extract usage metadata if present, with the Google Search queries the request ran
+        model_response.response_usage = self._response_usage(response)
 
         # If we have no content but have a role, add a default empty content
         if model_response.role and model_response.content is None and not model_response.tool_calls:
@@ -1513,7 +1524,7 @@ class Gemini(Model):
             ):
                 grounding_metadata = response_delta.candidates[0].grounding_metadata
                 citations.raw["grounding_metadata"] = grounding_metadata.model_dump()
-                citations.search_queries = grounding_metadata.web_search_queries or []
+                citations.search_queries = union_search_queries(grounding_metadata.web_search_queries)
                 # Extract url and title
                 chunks = grounding_metadata.grounding_chunks or []
                 for chunk in chunks:
@@ -1595,24 +1606,31 @@ class Gemini(Model):
 
         return new_instance
 
+    def _response_usage(self, response: GenerateContentResponse) -> Optional[MessageMetrics]:
+        """The usage a whole response reports, read from the raw response.
+
+        The request's usage carries the number of its search queries (union_search_queries, the
+        same list as its citations), as provider_metrics["web_search_queries"].
+        """
+        usage: Optional[MessageMetrics] = None
+        if getattr(response, "usage_metadata", None) is not None:
+            usage = self._get_metrics(response.usage_metadata)  # type: ignore[arg-type]
+        queries = union_search_queries(_web_search_queries(response))
+        if queries:
+            usage = _with_search_queries(usage or MessageMetrics(), len(queries))
+        return usage
+
     def _with_streamed_usage(
-        self, response: GenerateContentResponse, usage: StreamedUsage, retry_with_guidance: bool = False
+        self, response: GenerateContentResponse, usage: "_GeminiStreamUsage", retry_with_guidance: bool = False
     ) -> Iterator[ModelResponse]:
         """Parse a stream chunk, with the usage it adds to what the request reported before it.
 
-        Gemini reports the usage so far on its chunks. With collect_metrics_on_completion (the
-        default) only the final chunk's was counted, so a stream cut off part-way counted nothing;
-        each chunk's report is now read and sent on as what it adds to the reports before it, which
-        adds up to the final chunk's usage for a whole stream. Without it, each chunk's usage is
-        summed as reported, as before. The usage is read before the chunk is parsed, so a chunk whose
-        parse raises (a malformed function call retried with guidance) is still counted
-        (Model._parsed_with_usage).
+        The usage, Google Search grounding included, is read from the raw chunk before it is parsed
+        (_GeminiStreamUsage), so a chunk whose parse raises (a malformed function call retried with
+        guidance) is still counted (Model._parsed_with_usage).
         """
-        increment: Optional[MessageMetrics] = None
-        if self.collect_metrics_on_completion and getattr(response, "usage_metadata", None) is not None:
-            increment = usage.increment(self._get_metrics(response.usage_metadata))  # type: ignore[arg-type]
         return self._parsed_with_usage(
-            increment,
+            usage.read(response),
             lambda: self._parse_provider_response_delta(response, retry_with_guidance=retry_with_guidance),
         )
 
@@ -2217,3 +2235,73 @@ class Gemini(Model):
         except Exception as e:
             log_error(f"Error downloading blob {media_id}: {str(e)}")
             raise
+
+
+# The provider_metrics key of the number of Google Search queries a grounded request ran
+WEB_SEARCH_QUERIES = "web_search_queries"
+
+
+def _web_search_queries(response: Any) -> List[str]:
+    """The Google Search queries a response's grounding metadata lists, as the provider reported them
+    (a request's queries are their union_search_queries)."""
+    candidates = getattr(response, "candidates", None) or []
+    grounding = getattr(candidates[0], "grounding_metadata", None) if candidates else None
+    return list(getattr(grounding, "web_search_queries", None) or [])
+
+
+def _with_search_queries(metrics: MessageMetrics, count: int) -> MessageMetrics:
+    """A copy of metrics whose provider_metrics carry count Google Search queries."""
+    from dataclasses import replace
+
+    return replace(metrics, provider_metrics={**(metrics.provider_metrics or {}), WEB_SEARCH_QUERIES: count})
+
+
+class _GeminiStreamUsage:
+    """The usage of one streamed Gemini request, read from each chunk as it arrives.
+
+    Gemini reports the token usage so far on its chunks, and the Google Search queries the request
+    ran in the grounding metadata of the chunk or chunks that carry it, across the continuation hops
+    of the request too. The request's queries are the order-preserving distinct union of every list
+    it reported (union_search_queries), the same list as its message's citations, whatever the shape
+    of the lists: snapshots, per-chunk lists or disjoint hops. Its usage carries their number under
+    provider_metrics["web_search_queries"]. An empty list adds nothing; a cut stream counts the union
+    it received, and a retry is a new request. The one limit: an identical query run twice within
+    one request counts once.
+
+    With collect_metrics_on_completion (the default) each report of the usage so far is sent on as
+    what it adds to the reports before it (StreamedUsage). Without it, each chunk's token usage is
+    summed as reported, as before, and the queries the chunk added to the union are sent with it.
+    """
+
+    def __init__(self, model: "Gemini") -> None:
+        self._model = model
+        self._increments = StreamedUsage()
+        self._tokens: Optional[MessageMetrics] = None
+        self._queries: List[str] = []
+
+    def read(self, response: Any) -> Optional[MessageMetrics]:
+        usage_metadata = getattr(response, "usage_metadata", None)
+        queries = union_search_queries(self._queries, _web_search_queries(response))
+        added_queries = len(queries) - len(self._queries)
+        self._queries = queries
+        if not self._model.collect_metrics_on_completion:
+            # This mode keeps upstream's per-chunk token semantics exactly: a chunk's token usage is
+            # counted as reported, and only on a chunk with candidates (a trailing usage-only chunk
+            # adds no tokens), as the parser counts it. Only the queries the chunk added to the
+            # request's union are added, on any chunk.
+            tokens = (
+                self._model._get_metrics(usage_metadata)
+                if usage_metadata is not None and getattr(response, "candidates", None)
+                else None
+            )
+            if added_queries:
+                return _with_search_queries(tokens or MessageMetrics(), added_queries)
+            return tokens
+        if usage_metadata is None and not added_queries:
+            return None
+        if usage_metadata is not None:
+            self._tokens = self._model._get_metrics(usage_metadata)
+        so_far = self._tokens or MessageMetrics()
+        if self._queries:
+            so_far = _with_search_queries(so_far, len(self._queries))
+        return self._increments.increment(so_far)

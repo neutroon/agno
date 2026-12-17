@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, is_dataclass
 from dataclasses import fields as dc_fields
 from enum import Enum
 from time import time
@@ -6,6 +6,47 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 from uuid import uuid4
 
 from agno.utils.timer import Timer
+
+
+def _copy_data(value: Any) -> Any:
+    """A copy of a metrics value: plain containers (dict, list, tuple) are copied, recursively.
+
+    Metrics values are serialisable data. Copying their containers means metrics objects never share
+    mutable state, so summing into one object later can never change another. Any other value is
+    kept as it is, as upstream did: it is never deep-copied, so a value that cannot be copied (an
+    object holding a lock) cannot break a run.
+    """
+    if isinstance(value, dict):
+        return {key: _copy_data(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_data(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_data(item) for item in value)
+    return value
+
+
+def _as_data(obj: Any) -> Any:
+    """dataclasses.asdict without its deep copy: dataclasses become dicts, containers are copied
+    (_copy_data), and every other value is kept as it is."""
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {field.name: _as_data(getattr(obj, field.name)) for field in dc_fields(obj)}
+    if isinstance(obj, dict):
+        return {key: _as_data(item) for key, item in obj.items()}
+    if isinstance(obj, list):
+        return [_as_data(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_as_data(item) for item in obj)
+    return obj
+
+
+def _merge_numbers(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+    """Merge source into target: numbers are summed, other values replace target's, copied
+    (_copy_data), so the two never share mutable state."""
+    for key, value in source.items():
+        if key in target and isinstance(value, (int, float)) and isinstance(target[key], (int, float)):
+            target[key] += value
+        else:
+            target[key] = _copy_data(value)
 
 
 class ModelType(str, Enum):
@@ -84,18 +125,10 @@ class ModelMetrics(BaseMetrics):
         if other.provider_metrics is not None:
             if self.provider_metrics is None:
                 self.provider_metrics = {}
-            for k, v in other.provider_metrics.items():
-                if (
-                    k in self.provider_metrics
-                    and isinstance(v, (int, float))
-                    and isinstance(self.provider_metrics[k], (int, float))
-                ):
-                    self.provider_metrics[k] += v
-                else:
-                    self.provider_metrics[k] = v
+            _merge_numbers(self.provider_metrics, other.provider_metrics)
 
     def to_dict(self) -> Dict[str, Any]:
-        metrics_dict = asdict(self)
+        metrics_dict = _as_data(self)
         return {
             k: v
             for k, v in metrics_dict.items()
@@ -105,7 +138,7 @@ class ModelMetrics(BaseMetrics):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ModelMetrics":
         valid = {f.name for f in dc_fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        return cls(**{k: _copy_data(v) for k, v in data.items() if k in valid})
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +163,7 @@ class ModelCall(ModelMetrics):
     message_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        metrics_dict = asdict(self)
+        metrics_dict = _as_data(self)
         return {
             k: v
             for k, v in metrics_dict.items()
@@ -140,7 +173,7 @@ class ModelCall(ModelMetrics):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ModelCall":
         valid = {f.name for f in dc_fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        return cls(**{k: _copy_data(v) for k, v in data.items() if k in valid})
 
     def copy(self, model_type: Optional[str] = None) -> "ModelCall":
         """A copy of this call, under another model type if given."""
@@ -191,7 +224,7 @@ class StreamedUsage:
             increment.provider_metrics = {
                 key: value - earlier.get(key, 0)
                 if isinstance(value, (int, float)) and not isinstance(value, bool)
-                else value
+                else _copy_data(value)
                 for key, value in so_far.provider_metrics.items()
             }
         self._reported = so_far
@@ -213,7 +246,7 @@ class ToolCallMetrics:
     duration: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        metrics_dict = asdict(self)
+        metrics_dict = _as_data(self)
         metrics_dict.pop("timer", None)
         return {k: v for k, v in metrics_dict.items() if v is not None and (not isinstance(v, int) or v != 0)}
 
@@ -272,7 +305,7 @@ class MessageMetrics(BaseMetrics):
     provider_metrics: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        metrics_dict = asdict(self)
+        metrics_dict = _as_data(self)
         metrics_dict.pop("timer", None)
         return {
             k: v
@@ -283,7 +316,7 @@ class MessageMetrics(BaseMetrics):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "MessageMetrics":
         valid = {f.name for f in dc_fields(cls)} - {"timer"}
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        return cls(**{k: _copy_data(v) for k, v in data.items() if k in valid})
 
     def __add__(self, other: "MessageMetrics") -> "MessageMetrics":
         result = MessageMetrics(
@@ -329,15 +362,9 @@ class MessageMetrics(BaseMetrics):
         self_provider_metrics = self.provider_metrics
         other_provider_metrics = getattr(other, "provider_metrics", None)
         if self_provider_metrics is not None or other_provider_metrics is not None:
-            merged_pm: Dict[str, Any] = {}
-            if self_provider_metrics:
-                merged_pm.update(self_provider_metrics)
+            merged_pm: Dict[str, Any] = _copy_data(self_provider_metrics) if self_provider_metrics else {}
             if other_provider_metrics:
-                for k, v in other_provider_metrics.items():
-                    if k in merged_pm and isinstance(v, (int, float)) and isinstance(merged_pm[k], (int, float)):
-                        merged_pm[k] += v
-                    else:
-                        merged_pm[k] = v
+                _merge_numbers(merged_pm, other_provider_metrics)
             result.provider_metrics = merged_pm
         return result
 
@@ -392,7 +419,7 @@ class RunMetrics(BaseMetrics):
 
     def to_dict(self) -> Dict[str, Any]:
         calls = [call.to_dict() for call in self.calls or []]
-        metrics_dict = asdict(self)
+        metrics_dict = _as_data(self)
         metrics_dict.pop("timer", None)
         metrics_dict["calls"] = calls
         # Convert details dicts properly
@@ -425,14 +452,16 @@ class RunMetrics(BaseMetrics):
             converted_details: Dict[str, List[ModelMetrics]] = {}
             for model_type, model_metrics_list in filtered["details"].items():
                 converted_details[model_type] = [
-                    ModelMetrics.from_dict(model_metric) if isinstance(model_metric, dict) else model_metric
+                    ModelMetrics.from_dict(model_metric if isinstance(model_metric, dict) else model_metric.to_dict())
                     for model_metric in model_metrics_list
                 ]
             filtered["details"] = converted_details
         if filtered.get("calls") is not None:
             filtered["calls"] = [
-                ModelCall.from_dict(call) if isinstance(call, dict) else call for call in filtered["calls"]
+                ModelCall.from_dict(call if isinstance(call, dict) else call.to_dict()) for call in filtered["calls"]
             ] or None
+        if filtered.get("additional_metrics") is not None:
+            filtered["additional_metrics"] = _copy_data(filtered["additional_metrics"])
         return cls(**filtered)
 
     def __add__(self, other: "RunMetrics") -> "RunMetrics":
@@ -509,19 +538,9 @@ class RunMetrics(BaseMetrics):
         self_am = self.additional_metrics
         other_am = getattr(other, "additional_metrics", None)
         if self_am is not None or other_am is not None:
-            result.additional_metrics = {}
-            if self_am:
-                result.additional_metrics.update(self_am)
+            result.additional_metrics = _copy_data(self_am) if self_am else {}
             if other_am:
-                for k, v in other_am.items():
-                    if (
-                        k in result.additional_metrics
-                        and isinstance(v, (int, float))
-                        and isinstance(result.additional_metrics[k], (int, float))
-                    ):
-                        result.additional_metrics[k] += v
-                    else:
-                        result.additional_metrics[k] = v
+                _merge_numbers(result.additional_metrics, other_am)
 
         return result
 
@@ -582,7 +601,7 @@ class SessionMetrics(BaseMetrics):
     additional_metrics: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        metrics_dict = asdict(self)
+        metrics_dict = _as_data(self)
         if metrics_dict.get("details") is not None:
             valid_model_metrics_fields = {f.name for f in dc_fields(ModelMetrics)}
             details_dict = {}
@@ -615,12 +634,16 @@ class SessionMetrics(BaseMetrics):
                 for model_type, model_metrics_list in details_raw.items():
                     if isinstance(model_metrics_list, list):
                         converted[model_type] = [
-                            ModelMetrics.from_dict(model_metric) if isinstance(model_metric, dict) else model_metric
+                            ModelMetrics.from_dict(
+                                model_metric if isinstance(model_metric, dict) else model_metric.to_dict()
+                            )
                             for model_metric in model_metrics_list
                         ]
                 filtered["details"] = converted if converted else None
             else:
                 filtered.pop("details", None)
+        if filtered.get("additional_metrics") is not None:
+            filtered["additional_metrics"] = _copy_data(filtered["additional_metrics"])
 
         return cls(**filtered)
 
@@ -645,15 +668,7 @@ class SessionMetrics(BaseMetrics):
         if run_metrics.additional_metrics is not None:
             if self.additional_metrics is None:
                 self.additional_metrics = {}
-            for k, v in run_metrics.additional_metrics.items():
-                if (
-                    k in self.additional_metrics
-                    and isinstance(v, (int, float))
-                    and isinstance(self.additional_metrics[k], (int, float))
-                ):
-                    self.additional_metrics[k] += v
-                else:
-                    self.additional_metrics[k] = v
+            _merge_numbers(self.additional_metrics, run_metrics.additional_metrics)
 
         # Merge per-model details: Dict[str, List[ModelMetrics]] -> Dict[str, List[ModelMetrics]]
         if run_metrics.details:
@@ -715,15 +730,9 @@ class SessionMetrics(BaseMetrics):
         merged_am = None
         other_am = getattr(other, "additional_metrics", None)
         if self.additional_metrics is not None or other_am is not None:
-            merged_am = {}
-            if self.additional_metrics:
-                merged_am.update(self.additional_metrics)
+            merged_am = _copy_data(self.additional_metrics) if self.additional_metrics else {}
             if other_am:
-                for k, v in other_am.items():
-                    if k in merged_am and isinstance(v, (int, float)) and isinstance(merged_am[k], (int, float)):
-                        merged_am[k] += v
-                    else:
-                        merged_am[k] = v
+                _merge_numbers(merged_am, other_am)
 
         return SessionMetrics(
             input_tokens=self.input_tokens + getattr(other, "input_tokens", 0),
@@ -803,7 +812,7 @@ def accumulate_model_metrics(
         cache_write_tokens=cache_write_tokens,
         reasoning_tokens=reasoning_tokens,
         cost=usage.cost,
-        provider_metrics=usage.provider_metrics,
+        provider_metrics=_copy_data(usage.provider_metrics),
     )
 
     # Find-and-add by (provider, id), or append new entry
@@ -839,7 +848,7 @@ def accumulate_model_metrics(
             cache_write_tokens=cache_write_tokens,
             reasoning_tokens=reasoning_tokens,
             cost=usage.cost,
-            provider_metrics=dict(usage.provider_metrics) if usage.provider_metrics else None,
+            provider_metrics=_copy_data(usage.provider_metrics) if usage.provider_metrics else None,
         )
     )
 
@@ -994,12 +1003,4 @@ def merge_background_metrics(
         if bg_metrics.additional_metrics:
             if metrics.additional_metrics is None:
                 metrics.additional_metrics = {}
-            for k, v in bg_metrics.additional_metrics.items():
-                if (
-                    k in metrics.additional_metrics
-                    and isinstance(v, (int, float))
-                    and isinstance(metrics.additional_metrics[k], (int, float))
-                ):
-                    metrics.additional_metrics[k] += v
-                else:
-                    metrics.additional_metrics[k] = v
+            _merge_numbers(metrics.additional_metrics, bg_metrics.additional_metrics)

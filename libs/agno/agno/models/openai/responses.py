@@ -932,22 +932,12 @@ class OpenAIResponses(Model):
                 log_debug(f"Background response submitted: {provider_response.id}, polling for completion...")
                 provider_response = self._poll_background_response(provider_response.id)
 
-            if provider_response.status == "failed":
-                error_msg = provider_response.error.message if provider_response.error else "Background response failed"
-                raise ModelProviderError(message=error_msg, model_name=self.name, model_id=self.id)
-            if provider_response.status == "cancelled":
-                raise ModelProviderError(
-                    message=f"Background response {provider_response.id} was cancelled",
-                    model_name=self.name,
-                    model_id=self.id,
-                )
-            if provider_response.status == "incomplete":
-                log_warning(
-                    f"Background response {provider_response.id} completed with status 'incomplete': "
-                    f"{provider_response.incomplete_details}"
-                )
-
-            model_response = self._parse_provider_response(provider_response, response_format=response_format)
+            model_response = self._parse_counting_usage(
+                self._get_metrics(provider_response.usage) if provider_response.usage is not None else None,
+                lambda: self._parse_finished_response(provider_response, response_format=response_format),
+                assistant_message=assistant_message,
+                run_response=run_response,
+            )
 
             return model_response
 
@@ -1053,22 +1043,12 @@ class OpenAIResponses(Model):
                 log_debug(f"Background response submitted: {provider_response.id}, polling for completion...")
                 provider_response = await self._apoll_background_response(provider_response.id)
 
-            if provider_response.status == "failed":
-                error_msg = provider_response.error.message if provider_response.error else "Background response failed"
-                raise ModelProviderError(message=error_msg, model_name=self.name, model_id=self.id)
-            if provider_response.status == "cancelled":
-                raise ModelProviderError(
-                    message=f"Background response {provider_response.id} was cancelled",
-                    model_name=self.name,
-                    model_id=self.id,
-                )
-            if provider_response.status == "incomplete":
-                log_warning(
-                    f"Background response {provider_response.id} completed with status 'incomplete': "
-                    f"{provider_response.incomplete_details}"
-                )
-
-            model_response = self._parse_provider_response(provider_response, response_format=response_format)
+            model_response = self._parse_counting_usage(
+                self._get_metrics(provider_response.usage) if provider_response.usage is not None else None,
+                lambda: self._parse_finished_response(provider_response, response_format=response_format),
+                assistant_message=assistant_message,
+                run_response=run_response,
+            )
 
             return model_response
 
@@ -1351,6 +1331,23 @@ class OpenAIResponses(Model):
         """
         if len(function_call_results) > 0:
             messages.extend(function_call_results)
+
+    def _parse_finished_response(self, response: Response, **kwargs) -> ModelResponse:
+        """Check a finished (possibly background) response's status, then parse it."""
+        if response.status == "failed":
+            error_msg = response.error.message if response.error else "Background response failed"
+            raise ModelProviderError(message=error_msg, model_name=self.name, model_id=self.id)
+        if response.status == "cancelled":
+            raise ModelProviderError(
+                message=f"Background response {response.id} was cancelled",
+                model_name=self.name,
+                model_id=self.id,
+            )
+        if response.status == "incomplete":
+            log_warning(
+                f"Background response {response.id} completed with status 'incomplete': {response.incomplete_details}"
+            )
+        return self._parse_provider_response(response, **kwargs)
 
     def _parse_provider_response(self, response: Response, **kwargs) -> ModelResponse:
         """

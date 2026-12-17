@@ -931,21 +931,28 @@ class GeminiInteractions(Model):
                 model_response.tool_calls.append(tool_call)
 
         # Parse usage metrics
-        if hasattr(response, "usage") and response.usage:
-            usage = response.usage
-            model_response.response_usage = MessageMetrics(
-                input_tokens=getattr(usage, "total_input_tokens", 0) or 0,
-                output_tokens=getattr(usage, "total_output_tokens", 0) or 0,
-                total_tokens=getattr(usage, "total_tokens", 0) or 0,
-                cache_read_tokens=getattr(usage, "total_cached_tokens", 0) or 0,
-                reasoning_tokens=getattr(usage, "total_thought_tokens", 0) or 0,
-            )
+        usage_metrics = self._response_usage(response)
+        if usage_metrics is not None:
+            model_response.response_usage = usage_metrics
 
         if model_response.provider_data is None:
             model_response.provider_data = {}
         model_response.provider_data["interaction_id"] = interaction_id
 
         return model_response
+
+    def _response_usage(self, response: Any) -> Optional[MessageMetrics]:
+        """Read a finished interaction's usage, before (and whether or not) its status lets it parse."""
+        if not (hasattr(response, "usage") and response.usage):
+            return None
+        usage = response.usage
+        return MessageMetrics(
+            input_tokens=getattr(usage, "total_input_tokens", 0) or 0,
+            output_tokens=getattr(usage, "total_output_tokens", 0) or 0,
+            total_tokens=getattr(usage, "total_tokens", 0) or 0,
+            cache_read_tokens=getattr(usage, "total_cached_tokens", 0) or 0,
+            reasoning_tokens=getattr(usage, "total_thought_tokens", 0) or 0,
+        )
 
     def _parse_provider_response_delta(
         self, stream_event: Any, assistant_message: Message, stream_state: Dict[str, Any]
@@ -1284,7 +1291,12 @@ class GeminiInteractions(Model):
                 interaction = self._poll_until_terminal(interaction)
             assistant_message.metrics.stop_timer()
 
-            return self._parse_provider_response(interaction)
+            return self._parse_counting_usage(
+                self._response_usage(interaction),
+                lambda: self._parse_provider_response(interaction),
+                assistant_message=assistant_message,
+                run_response=run_response,
+            )
 
         except Exception as e:
             log_error(f"Error from Gemini Interactions API: {str(e)}")
@@ -1343,7 +1355,10 @@ class GeminiInteractions(Model):
                         # Doc guidance: any non-in_progress status ends the loop.
                         # Surface the final snapshot through the non-stream parser
                         # so content + errors (failed) are handled.
-                        yield self._parse_provider_response(snapshot)
+                        for snapshot_response in self._parsed_with_usage(
+                            self._response_usage(snapshot), lambda: self._parse_provider_response(snapshot)
+                        ):
+                            yield snapshot_response
                         break
                     time.sleep(self.agent_poll_interval)
                     resumed = client.interactions.get(
@@ -1386,7 +1401,12 @@ class GeminiInteractions(Model):
                 interaction = await self._apoll_until_terminal(interaction)
             assistant_message.metrics.stop_timer()
 
-            return self._parse_provider_response(interaction)
+            return self._parse_counting_usage(
+                self._response_usage(interaction),
+                lambda: self._parse_provider_response(interaction),
+                assistant_message=assistant_message,
+                run_response=run_response,
+            )
 
         except Exception as e:
             log_error(f"Error from Gemini Interactions API (async): {str(e)}")
@@ -1442,7 +1462,10 @@ class GeminiInteractions(Model):
                     snapshot = await client.aio.interactions.get(interaction_id)
                     status = getattr(snapshot, "status", None)
                     if status != "in_progress":
-                        yield self._parse_provider_response(snapshot)
+                        for snapshot_response in self._parsed_with_usage(
+                            self._response_usage(snapshot), lambda: self._parse_provider_response(snapshot)
+                        ):
+                            yield snapshot_response
                         break
                     await asyncio.sleep(self.agent_poll_interval)
                     resumed = await client.aio.interactions.get(

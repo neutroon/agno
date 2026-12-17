@@ -240,3 +240,10 @@ def test_to_dict_omits_citations_without_queries(citations):
 def test_old_row_without_citations_loads():
     message = Message.from_dict({"role": "assistant", "content": "Answer.", "created_at": 1})
     assert message.citations is None
+
+
+def test_a_chunk_listing_a_query_twice_lists_it_once():
+    # One definition of a request's queries (union_search_queries), from its first chunk on
+    later = _citations(["a", "b", "a"])
+    assert _keep_earlier_search_queries(None, later).search_queries == ["a", "b"]
+    assert later.search_queries == ["a", "b", "a"]

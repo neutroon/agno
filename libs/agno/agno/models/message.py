@@ -37,6 +37,21 @@ class DocumentCitation(BaseModel):
     file_name: Optional[str] = None
 
 
+def union_search_queries(*query_lists: Optional[List[str]]) -> List[str]:
+    """A request's search queries: the order-preserving distinct union of every list it reported.
+
+    A provider can report a request's search queries on several chunks, and across the continuation
+    hops of one request, and whether each list is the request's whole list so far or only its new
+    queries is not documented. The union is right under every shape: it never counts a query twice
+    (a snapshot repeated, grown or shortened) and never misses a distinct one (per-chunk lists,
+    disjoint hops). It is the one definition of a request's queries, used for the message's
+    citations and for the billed count on its usage (the length of this list), so the two agree.
+
+    Its one limit: an identical query run twice within one request is one query here.
+    """
+    return list(dict.fromkeys(query for queries in query_lists for query in (queries or [])))
+
+
 class Citations(BaseModel):
     """Citations for the message"""
 
