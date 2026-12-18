@@ -924,7 +924,7 @@ class TestContinueRunApprovalResolution:
             with (
                 patch("agno.team._run._asetup_session", new=AsyncMock(return_value=team_session)),
                 patch("agno.team._run.aregister_run", new=AsyncMock()),
-                patch("agno.team._run.acleanup_run", new=AsyncMock()),
+                patch("agno.team._run.arelease_run", new=AsyncMock()),
                 patch("agno.team._init._disconnect_connectable_tools"),
                 patch("agno.team._init._disconnect_mcp_tools", new=AsyncMock()),
                 patch("agno.team._tools._check_and_refresh_mcp_tools", new=AsyncMock()),
@@ -985,7 +985,7 @@ class TestContinueRunApprovalResolution:
             with (
                 patch("agno.team._run._asetup_session", new=AsyncMock(return_value=team_session)),
                 patch("agno.team._run.aregister_run", new=AsyncMock()),
-                patch("agno.team._run.acleanup_run", new=AsyncMock()),
+                patch("agno.team._run.arelease_run", new=AsyncMock()),
                 patch("agno.team._init._disconnect_connectable_tools"),
                 patch("agno.team._init._disconnect_mcp_tools", new=AsyncMock()),
                 patch("agno.team._tools._aresolve_callable_resources", new=AsyncMock()),

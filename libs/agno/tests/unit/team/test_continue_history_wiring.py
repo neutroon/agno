@@ -184,10 +184,10 @@ def _patch_async_dispatch(monkeypatch: pytest.MonkeyPatch, team_session: TeamSes
     async def fake_asetup_session(team, run_context, session_id, user_id, run_id):
         return team_session
 
-    async def fake_aregister_run(run_id):
+    async def fake_aregister_run(run_id, **kwargs):
         return None
 
-    async def fake_acleanup_run(run_id):
+    async def fake_arelease_run(registration):
         return None
 
     async def fake_disconnect_mcp_tools(team):
@@ -195,7 +195,7 @@ def _patch_async_dispatch(monkeypatch: pytest.MonkeyPatch, team_session: TeamSes
 
     monkeypatch.setattr(_run, "_asetup_session", fake_asetup_session)
     monkeypatch.setattr(_run, "aregister_run", fake_aregister_run)
-    monkeypatch.setattr(_run, "acleanup_run", fake_acleanup_run)
+    monkeypatch.setattr(_run, "arelease_run", fake_arelease_run)
     monkeypatch.setattr(_init, "_disconnect_connectable_tools", lambda team: None)
     monkeypatch.setattr(_init, "_disconnect_mcp_tools", fake_disconnect_mcp_tools)
     monkeypatch.setattr(_tools, "_determine_tools_for_model", lambda *a, **kw: [])

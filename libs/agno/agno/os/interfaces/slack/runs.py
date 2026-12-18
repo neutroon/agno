@@ -40,11 +40,10 @@ class SlackRuns:
         self._aliases: Dict[str, str] = {}
 
     def spawn(self, coro: Awaitable[Any]) -> "asyncio.Task[Any]":
-        task = asyncio.ensure_future(coro)
-        # A strong reference, so the task is not collected before it finishes
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        return task
+        from agno.run.background import spawn
+
+        # Tagged once it knows its session and run (context.resolve_context), and kept on _tasks until it ends
+        return spawn(coro, session_id=None, run_id=None, keep=self._tasks)
 
     async def aclose(self, timeout: float = 30.0) -> None:
         """Let in-flight runs finish, then cancel the rest so their streams and statuses close."""

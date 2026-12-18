@@ -18,7 +18,7 @@ from agno.run.agent import (
     RunPausedEvent,
 )
 from agno.run.base import CancellationStage, RunStatus
-from agno.run.cancel import acleanup_run, araise_if_cancelled
+from agno.run.cancel import RunRegistration, araise_if_cancelled, arelease_run, release_when_done
 from agno.run.concurrency import SSE_KEEPALIVE_INTERVAL_SECONDS, background_run_slot, is_worker_managed
 from agno.run.team import RunCancelledEvent as TeamRunCancelledEvent
 from agno.run.team import RunCompletedEvent as TeamRunCompletedEvent
@@ -177,14 +177,18 @@ def spawn(
     run_id: Optional[str],
     user_id: Optional[str] = None,
     keep: Optional[Set[Any]] = _background_tasks,
+    name: Optional[str] = None,
 ) -> "asyncio.Task[Any]":
     """Run ``coro`` on a detached task that the caller does not await, tagged with what it works for.
 
     ``keep`` is the set the task is kept on until it ends: ``_background_tasks`` (drained at
     AgentOS shutdown) by default, the caller's own set, or None when the caller keeps it itself.
+    ``name`` names the task.
     """
     # A coroutine always becomes a task
     task = cast("asyncio.Task[Any]", asyncio.ensure_future(coro))
+    if name is not None:
+        task.set_name(name)
     _task_tags[task] = BackgroundTask(session_id=session_id, run_id=run_id, user_id=user_id, task=task)
 
     def _forget(done: "asyncio.Future[Any]") -> None:
@@ -196,6 +200,17 @@ def spawn(
         keep.add(task)
     task.add_done_callback(_forget)
     return task
+
+
+def retag_current_task(*, session_id: Optional[str], run_id: Optional[str], user_id: Optional[str] = None) -> None:
+    """Tag the running task, spawned before it knew what it works for, once it does (a Slack event
+    handler, once it has resolved its session). A task ``spawn`` did not start is left untagged."""
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return
+    if task is not None and task in _task_tags:
+        _task_tags[task] = BackgroundTask(session_id=session_id, run_id=run_id, user_id=user_id, task=task)
 
 
 def _running(task: "asyncio.Future[Any]") -> bool:
@@ -222,9 +237,12 @@ def _spawn_background(
     session_id: Optional[str] = None,
     run_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    registration: Optional[RunRegistration] = None,
 ) -> None:
-    """A background run's detached task (``spawn`` on ``_background_tasks``)."""
-    spawn(coro, session_id=session_id, run_id=run_id, user_id=user_id)
+    """A background run's detached task (``spawn`` on ``_background_tasks``). The task owns
+    ``registration``: it is released when the task ends, even if the task is cancelled before it
+    first runs."""
+    release_when_done(spawn(coro, session_id=session_id, run_id=run_id, user_id=user_id), registration)
 
 
 async def await_background_runs(timeout: Optional[float] = None) -> None:
@@ -250,8 +268,14 @@ async def _execute_background(
     on_running: Optional[Callable[[], Awaitable[None]]] = None,
     on_failure: Optional[Callable[[], Awaitable[None]]] = None,
     slot_factory: Any = background_run_slot,
+    registration: Optional[RunRegistration] = None,
 ) -> None:
-    """Acquire a slot, persist RUNNING, execute, and settle exceptional exits."""
+    """Acquire a slot, persist RUNNING, execute, and settle exceptional exits.
+
+    ``registration`` is the run's registration as executing, made when the run was accepted; this
+    task owns it from then and releases it on every exit, before the run's terminal bookkeeping
+    (``on_terminal``, the requester notice), so a cancel never reaches a run that has ended.
+    """
     try:
         await araise_if_cancelled(run.run_id)
         async with slot_factory(run_id=run.run_id):
@@ -269,7 +293,6 @@ async def _execute_background(
                 await on_failure()
         except Exception:
             log_error(f"Failed to persist cancelled background run {run.run_id}", exc_info=True)
-        await acleanup_run(run.run_id)
     except asyncio.CancelledError:
         if not is_worker_managed(run.run_id) and run.status != RunStatus.paused:
             with suppress(Exception):
@@ -285,11 +308,16 @@ async def _execute_background(
                 await on_failure()
         except Exception:
             log_error(f"Failed to persist error for background run {run.run_id}", exc_info=True)
-        await acleanup_run(run.run_id)
     finally:
         try:
-            if on_terminal is not None:
-                await on_terminal()
+            try:
+                # The run stops executing before its bookkeeping. Its own execution released the
+                # registration it made itself; a run that never got that far (cancelled before it
+                # started, refused, or failed) leaves only this one, released on every exit.
+                await arelease_run(registration)
+            finally:
+                if on_terminal is not None:
+                    await on_terminal()
         finally:
             _notify_run_requester(run)
 

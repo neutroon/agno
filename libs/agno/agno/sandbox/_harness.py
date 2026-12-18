@@ -417,51 +417,46 @@ def _output_schema(agent: "BaseExternalAgent", kwargs: Dict[str, Any]) -> Any:
 
 
 async def arun(agent: "BaseExternalAgent", input: Any, **kwargs: Any) -> RunOutput:
-    from agno.run.cancel import acleanup_run, aregister_run
+    from agno.run.cancel import aregister_run
 
     # A workflow step or a team member waits its turn for a busy agent; any other run is refused.
     wait_for_turn = bool(kwargs.pop("_wait_for_turn", False))
     execution = _execution(agent, input, kwargs)
     session_id = kwargs.get("session_id") or str(uuid4())
-    await aregister_run(execution["run_id"], session_id=session_id, user_id=kwargs.get("user_id"))
-    try:
+    async with await aregister_run(execution["run_id"], session_id=session_id, user_id=kwargs.get("user_id")):
         async with agent._asubscription_slot(wait=wait_for_turn, run_id=execution["run_id"]):
             run = await coordinator(agent).arun(session_id, **execution)
-    finally:
-        await acleanup_run(execution["run_id"])
     # The runtime returns structured output as JSON; parse it into the caller's schema as the host path does.
     agent._apply_output_schema(run, _output_schema(agent, kwargs))
     return run
 
 
 async def astream(agent: "BaseExternalAgent", input: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
-    from agno.run.cancel import acleanup_run, aregister_run
+    from agno.run.cancel import aregister_run
 
     wait_for_turn = bool(kwargs.pop("_wait_for_turn", False))
     execution = _execution(agent, input, kwargs)
     session_id = kwargs.get("session_id") or str(uuid4())
-    await aregister_run(execution["run_id"], session_id=session_id, user_id=kwargs.get("user_id"))
-    runner = coordinator(agent)
-    iterator = runner.astream(session_id, **execution)
-    events: List[Dict[str, Any]] = []
-    skipped = {event.value for event in agent.events_to_skip or []}
-    try:
-        async with agent._asubscription_slot(wait=wait_for_turn, run_id=execution["run_id"]):
-            async for value in iterator:
-                if isinstance(value, RunOutput):
-                    if agent.store_events:
-                        await runner.store._apublish_events(value.to_dict(), events)
-                    agent._apply_output_schema(value, _output_schema(agent, kwargs))
-                if not isinstance(value, RunOutput) or kwargs.get("yield_run_output", False):
-                    yield value
-                # The queue publisher stamps the same object before resuming us.
-                if agent.store_events and not isinstance(value, RunOutput) and value.event not in skipped:
-                    events.append(value.to_dict())
-    finally:
+    # Released on every exit, the iterator's setup included
+    async with await aregister_run(execution["run_id"], session_id=session_id, user_id=kwargs.get("user_id")):
+        runner = coordinator(agent)
+        iterator = runner.astream(session_id, **execution)
+        events: List[Dict[str, Any]] = []
+        skipped = {event.value for event in agent.events_to_skip or []}
         try:
-            await iterator.aclose()
+            async with agent._asubscription_slot(wait=wait_for_turn, run_id=execution["run_id"]):
+                async for value in iterator:
+                    if isinstance(value, RunOutput):
+                        if agent.store_events:
+                            await runner.store._apublish_events(value.to_dict(), events)
+                        agent._apply_output_schema(value, _output_schema(agent, kwargs))
+                    if not isinstance(value, RunOutput) or kwargs.get("yield_run_output", False):
+                        yield value
+                    # The queue publisher stamps the same object before resuming us.
+                    if agent.store_events and not isinstance(value, RunOutput) and value.event not in skipped:
+                        events.append(value.to_dict())
         finally:
-            await acleanup_run(execution["run_id"])
+            await iterator.aclose()
 
 
 async def aprepare_pending_run(

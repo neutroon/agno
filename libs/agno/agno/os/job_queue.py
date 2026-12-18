@@ -1404,7 +1404,7 @@ class QueueWorker:
             if asked is None:
                 return
             from agno.run.authorization import AUTHORIZATION_KEY
-            from agno.run.background import _requester_listeners, _requester_notices, notify_requester
+            from agno.run.background import _requester_listeners, _requester_notices, notify_requester, spawn
 
             if not _requester_listeners:
                 return
@@ -1430,9 +1430,14 @@ class QueueWorker:
             if status is not None:
                 notify_requester(asked, {**work, "status": states[status]}, authority)
                 return
-            task = asyncio.ensure_future(read_then_tell())
-            _requester_notices.add(task)
-            task.add_done_callback(_requester_notices.discard)
+            # Tagged with the conversation it tells, as each notice it sends is
+            spawn(
+                read_then_tell(),
+                session_id=asked.get("session_id"),
+                run_id=job["id"],
+                user_id=asked.get("user_id"),
+                keep=_requester_notices,
+            )
         except Exception as exc:
             log_error(f"Job queue: could not tell a conversation that job {job.get('id')} ended: {exc}")
 

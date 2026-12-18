@@ -1463,9 +1463,17 @@ class BaseExternalAgent:
     async def _run_cancellation(
         self, run_id: str, session_id: Optional[str] = None, user_id: Optional[str] = None
     ) -> AsyncIterator[None]:
-        from agno.run.cancel import acleanup_run, ais_cancelled, araise_if_cancelled, aregister_run
+        from agno.run.cancel import aregister_run
 
-        await aregister_run(run_id, session_id=session_id, user_id=user_id)
+        # Released on every exit, after the watch below has stopped
+        async with await aregister_run(run_id, session_id=session_id, user_id=user_id):
+            async with self._watching_cancellation(run_id):
+                yield
+
+    @asynccontextmanager
+    async def _watching_cancellation(self, run_id: str) -> AsyncIterator[None]:
+        from agno.run.cancel import ais_cancelled, araise_if_cancelled
+
         owner_token = _handle_owner.set(object())
 
         async def watch() -> None:
@@ -1491,7 +1499,6 @@ class BaseExternalAgent:
                 await watcher
             self._clear_run_handle(run_id)
             _handle_owner.reset(owner_token)
-            await acleanup_run(run_id)
 
     # ---------------------------------------------------------------------------
     # Structured output
@@ -1773,7 +1780,6 @@ class BaseExternalAgent:
         # A busy agent likewise: refused here, not accepted and then stored as a failed run.
         await self._arefuse_if_busy()
         run = await self._aprepare_pending_run(run_id, session_id, user_id, input)
-        await aregister_run(run_id, session_id=session_id, user_id=user_id)
         transport = (
             _BackgroundStream(run, yield_run_output=yield_run_output, end_at_pause=self._uses_native_hitl)
             if stream
@@ -1816,19 +1822,28 @@ class BaseExternalAgent:
                     )
                 await transport.publish(event)
 
-        _spawn_background(
-            _execute_background(
-                run,
-                execute,
-                transition,
-                on_running=transport.running if transport else None,
-                on_terminal=transport.complete if transport else None,
-                on_failure=failure,
-            ),
-            session_id=session_id,
-            run_id=run_id,
-            user_id=user_id,
-        )
+        # Registered as executing once accepted, right before the task that owns the registration
+        # from here and releases it on every exit
+        registration = await aregister_run(run_id, session_id=session_id, user_id=user_id)
+        try:
+            _spawn_background(
+                _execute_background(
+                    run,
+                    execute,
+                    transition,
+                    on_running=transport.running if transport else None,
+                    on_terminal=transport.complete if transport else None,
+                    on_failure=failure,
+                    registration=registration,
+                ),
+                session_id=session_id,
+                run_id=run_id,
+                user_id=user_id,
+                registration=registration,
+            )
+        except BaseException:
+            await registration.arelease()
+            raise
         return transport if transport is not None else run
 
     async def _arun_background_stream(self, input: Any, **kwargs: Any) -> AsyncIterator[Any]:

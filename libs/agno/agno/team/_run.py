@@ -59,22 +59,24 @@ from agno.run.agent import (
 # One registry for every detached run, shared with agents, so AgentOS shutdown drains one set.
 from agno.run.background import _background_tasks, spawn  # noqa: E402, F401 - re-exported
 from agno.run.cancel import (
-    acancel_run as acancel_run_global,
-)
-from agno.run.cancel import (
+    RunRegistration,
     acleanup_member_runs,
-    acleanup_run,
+    aclear_cancellation,
     adrain_member_tasks,
     aget_member_run_ids,
     araise_if_cancelled,
     aregister_member_run,
     aregister_run,
+    arelease_run,
     cleanup_member_runs,
-    cleanup_run,
     get_member_run_ids,
     raise_if_cancelled,
     register_member_run,
     register_run,
+    release_run,
+)
+from agno.run.cancel import (
+    acancel_run as acancel_run_global,
 )
 from agno.run.cancel import (
     cancel_run as cancel_run_global,
@@ -276,6 +278,13 @@ def _run_tasks(
     # Bind run_messages early so the cancellation handler can read it
     # if cancel fires before the message list is built.
     run_messages: Optional[RunMessages] = None
+    # Registered here, where it is released: run_dispatch has resolved the session and person
+    # by now, and a stream registers only once it is iterated
+    registration = register_run(
+        run_response.run_id,  # type: ignore[arg-type]
+        session_id=run_response.session_id,
+        user_id=run_response.user_id,
+    )
     try:
         run_input = cast(TeamRunInput, run_response.input)
         team.model = cast(Model, team.model)
@@ -567,16 +576,19 @@ def _run_tasks(
         return run_response
 
     finally:
-        # Cancel background futures on error
-        for future in (memory_future, learning_future):
-            if future is not None and not future.done():
-                future.cancel()
-                try:
-                    future.result(timeout=0)
-                except Exception:
-                    pass
-        _disconnect_connectable_tools(team)
-        cleanup_run(run_response.run_id)  # type: ignore
+        try:
+            # Cancel background futures on error
+            for future in (memory_future, learning_future):
+                if future is not None and not future.done():
+                    future.cancel()
+                    try:
+                        future.result(timeout=0)
+                    except Exception:
+                        pass
+            _disconnect_connectable_tools(team)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
 
     return run_response
 
@@ -629,6 +641,13 @@ def _run_tasks_stream(
     # Bind run_messages early so the cancellation handler can read it
     # if cancel fires before the message list is built.
     run_messages: Optional[RunMessages] = None
+    # Registered here, where it is released: run_dispatch has resolved the session and person
+    # by now, and a stream registers only once it is iterated
+    registration = register_run(
+        run_response.run_id,  # type: ignore[arg-type]
+        session_id=run_response.session_id,
+        user_id=run_response.user_id,
+    )
     try:
         run_input = cast(TeamRunInput, run_response.input)
         team.model = cast(Model, team.model)
@@ -1091,17 +1110,20 @@ def _run_tasks_stream(
         yield run_error
 
     finally:
-        # Cancel background futures on error
-        for future in (memory_future, learning_future):
-            if future is not None and not future.done():
-                future.cancel()
-                try:
-                    future.result(timeout=0)
-                except Exception:
-                    pass
+        try:
+            # Cancel background futures on error
+            for future in (memory_future, learning_future):
+                if future is not None and not future.done():
+                    future.cancel()
+                    try:
+                        future.result(timeout=0)
+                    except Exception:
+                        pass
 
-        _disconnect_connectable_tools(team)
-        cleanup_run(run_response.run_id)  # type: ignore
+            _disconnect_connectable_tools(team)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
 
 
 def _run(
@@ -1171,6 +1193,13 @@ def _run(
 
     memory_future = None
     learning_future = None
+    # Registered here, where it is released: run_dispatch has resolved the session and person
+    # by now, and a stream registers only once it is iterated
+    registration = register_run(
+        run_response.run_id,  # type: ignore[arg-type]
+        session_id=run_response.session_id,
+        user_id=run_response.user_id,
+    )
     try:
         # Set up retry logic
         num_attempts = team.retries + 1
@@ -1456,19 +1485,21 @@ def _run(
 
                 return run_response
     finally:
-        # Cancel background futures on error (wait_for_open_threads handles waiting on success)
-        for future in (memory_future, learning_future):
-            if future is not None and not future.done():
-                future.cancel()
-                try:
-                    future.result(timeout=0)
-                except Exception:
-                    pass
+        try:
+            # Cancel background futures on error (wait_for_open_threads handles waiting on success)
+            for future in (memory_future, learning_future):
+                if future is not None and not future.done():
+                    future.cancel()
+                    try:
+                        future.result(timeout=0)
+                    except Exception:
+                        pass
 
-        # Always disconnect connectable tools
-        _disconnect_connectable_tools(team)
-        # Always clean up the run tracking
-        cleanup_run(run_response.run_id)  # type: ignore
+            # Always disconnect connectable tools
+            _disconnect_connectable_tools(team)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
     return run_response  # Defensive fallback for type-checker; all paths return inside the loop
 
 
@@ -1541,6 +1572,13 @@ def _run_stream(
 
     memory_future = None
     learning_future = None
+    # Registered here, where it is released: run_dispatch has resolved the session and person
+    # by now, and a stream registers only once it is iterated
+    registration = register_run(
+        run_response.run_id,  # type: ignore[arg-type]
+        session_id=run_response.session_id,
+        user_id=run_response.user_id,
+    )
     try:
         # Set up retry logic
         num_attempts = team.retries + 1
@@ -1932,19 +1970,21 @@ def _run_stream(
                 _cleanup_and_store(team, run_response=run_response, session=session)
                 yield run_error
     finally:
-        # Cancel background futures on error (wait_for_thread_tasks_stream handles waiting on success)
-        for future in (memory_future, learning_future):
-            if future is not None and not future.done():
-                future.cancel()
-                try:
-                    future.result(timeout=0)
-                except Exception:
-                    pass
+        try:
+            # Cancel background futures on error (wait_for_thread_tasks_stream handles waiting on success)
+            for future in (memory_future, learning_future):
+                if future is not None and not future.done():
+                    future.cancel()
+                    try:
+                        future.result(timeout=0)
+                    except Exception:
+                        pass
 
-        # Always disconnect connectable tools
-        _disconnect_connectable_tools(team)
-        # Always clean up the run tracking
-        cleanup_run(run_response.run_id)  # type: ignore
+            # Always disconnect connectable tools
+            _disconnect_connectable_tools(team)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
 
 
 def run_dispatch(
@@ -2007,126 +2047,119 @@ def run_dispatch(
     # Validate input against input_schema if provided
     validated_input = validate_input(input, team.input_schema)
 
-    try:
-        # Register run for cancellation tracking (after validation succeeds)
-        register_run(run_id, session_id=session_id, user_id=user_id)  # type: ignore[arg-type]
+    # Normalise hook & guardrails
+    if not team._hooks_normalised:
+        if team.pre_hooks:
+            team.pre_hooks = normalize_pre_hooks(team.pre_hooks)  # type: ignore
+        if team.post_hooks:
+            team.post_hooks = normalize_post_hooks(team.post_hooks)  # type: ignore
+        team._hooks_normalised = True
 
-        # Normalise hook & guardrails
-        if not team._hooks_normalised:
-            if team.pre_hooks:
-                team.pre_hooks = normalize_pre_hooks(team.pre_hooks)  # type: ignore
-            if team.post_hooks:
-                team.post_hooks = normalize_post_hooks(team.post_hooks)  # type: ignore
-            team._hooks_normalised = True
+    session_id, user_id = _initialize_session(team, session_id=session_id, user_id=user_id)
 
-        session_id, user_id = _initialize_session(team, session_id=session_id, user_id=user_id)
+    image_artifacts, video_artifacts, audio_artifacts, file_artifacts = validate_media_object_id(
+        images=images, videos=videos, audios=audio, files=files
+    )
 
-        image_artifacts, video_artifacts, audio_artifacts, file_artifacts = validate_media_object_id(
-            images=images, videos=videos, audios=audio, files=files
-        )
+    # Create RunInput to capture the original user input
+    run_input = TeamRunInput(
+        input_content=validated_input,
+        images=image_artifacts,
+        videos=video_artifacts,
+        audios=audio_artifacts,
+        files=file_artifacts,
+    )
 
-        # Create RunInput to capture the original user input
-        run_input = TeamRunInput(
-            input_content=validated_input,
-            images=image_artifacts,
-            videos=video_artifacts,
-            audios=audio_artifacts,
-            files=file_artifacts,
-        )
+    # Read existing session from database
+    from copy import deepcopy
 
-        # Read existing session from database
-        from copy import deepcopy
+    team_session = _read_or_create_session(team, session_id=session_id, user_id=user_id)
+    # Snapshot BEFORE _update_metadata merges team.metadata into the session dict,
+    # so the session layer keeps the session's own values (team < session < call-site).
+    session_metadata = deepcopy(team_session.metadata)
+    _update_metadata(team, session=team_session)
 
-        team_session = _read_or_create_session(team, session_id=session_id, user_id=user_id)
-        # Snapshot BEFORE _update_metadata merges team.metadata into the session dict,
-        # so the session layer keeps the session's own values (team < session < call-site).
-        session_metadata = deepcopy(team_session.metadata)
-        _update_metadata(team, session=team_session)
+    # Resolve run options with session-stored metadata as the middle layer
+    opts = resolve_run_options(
+        team,
+        stream=stream,
+        stream_events=stream_events,
+        yield_run_output=yield_run_output,
+        add_history_to_context=add_history_to_context,
+        add_dependencies_to_context=add_dependencies_to_context,
+        add_session_state_to_context=add_session_state_to_context,
+        dependencies=dependencies,
+        knowledge_filters=knowledge_filters,
+        metadata=metadata,
+        session_metadata=session_metadata,
+        output_schema=output_schema,
+    )
 
-        # Resolve run options with session-stored metadata as the middle layer
-        opts = resolve_run_options(
-            team,
-            stream=stream,
-            stream_events=stream_events,
-            yield_run_output=yield_run_output,
-            add_history_to_context=add_history_to_context,
-            add_dependencies_to_context=add_dependencies_to_context,
-            add_session_state_to_context=add_session_state_to_context,
-            dependencies=dependencies,
-            knowledge_filters=knowledge_filters,
-            metadata=metadata,
-            session_metadata=session_metadata,
-            output_schema=output_schema,
-        )
+    # Initialize session state
+    session_state = _initialize_session_state(
+        team,
+        session_state=session_state if session_state is not None else {},
+        user_id=user_id,
+        session_id=session_id,
+        run_id=run_id,
+    )
+    # Update session state from DB
+    session_state = _load_session_state(team, session=team_session, session_state=session_state)
 
-        # Initialize session state
-        session_state = _initialize_session_state(
-            team,
-            session_state=session_state if session_state is not None else {},
-            user_id=user_id,
-            session_id=session_id,
-            run_id=run_id,
-        )
-        # Update session state from DB
-        session_state = _load_session_state(team, session=team_session, session_state=session_state)
+    # Track which options were explicitly provided for run_context precedence
+    dependencies_provided = dependencies is not None
+    knowledge_filters_provided = knowledge_filters is not None
+    metadata_provided = metadata is not None
 
-        # Track which options were explicitly provided for run_context precedence
-        dependencies_provided = dependencies is not None
-        knowledge_filters_provided = knowledge_filters is not None
-        metadata_provided = metadata is not None
+    team.model = cast(Model, team.model)
 
-        team.model = cast(Model, team.model)
+    # Initialize run context
+    run_context = run_context or RunContext(
+        run_id=run_id,
+        session_id=session_id,
+        user_id=user_id,
+        session_state=session_state,
+        dependencies=opts.dependencies,
+        knowledge_filters=opts.knowledge_filters,
+        metadata=opts.metadata,
+        output_schema=opts.output_schema,
+    )
+    # Apply options with precedence: explicit args > existing run_context > resolved defaults.
+    opts.apply_to_context(
+        run_context,
+        dependencies_provided=dependencies_provided,
+        knowledge_filters_provided=knowledge_filters_provided,
+        metadata_provided=metadata_provided,
+        user_id=user_id,
+    )
 
-        # Initialize run context
-        run_context = run_context or RunContext(
-            run_id=run_id,
-            session_id=session_id,
-            user_id=user_id,
-            session_state=session_state,
-            dependencies=opts.dependencies,
-            knowledge_filters=opts.knowledge_filters,
-            metadata=opts.metadata,
-            output_schema=opts.output_schema,
-        )
-        # Apply options with precedence: explicit args > existing run_context > resolved defaults.
-        opts.apply_to_context(
-            run_context,
-            dependencies_provided=dependencies_provided,
-            knowledge_filters_provided=knowledge_filters_provided,
-            metadata_provided=metadata_provided,
-            user_id=user_id,
-        )
+    # Resolve callable dependencies once before retry loop
+    if run_context.dependencies is not None:
+        _resolve_run_dependencies(team, run_context=run_context)
 
-        # Resolve callable dependencies once before retry loop
-        if run_context.dependencies is not None:
-            _resolve_run_dependencies(team, run_context=run_context)
+    # Configure the model for runs
+    response_format: Optional[Union[Dict, Type[BaseModel]]] = (
+        get_response_format(team, run_context=run_context) if team.parser_model is None else None
+    )
 
-        # Configure the model for runs
-        response_format: Optional[Union[Dict, Type[BaseModel]]] = (
-            get_response_format(team, run_context=run_context) if team.parser_model is None else None
-        )
+    # Create a new run_response for this attempt
+    run_response = TeamRunOutput(
+        run_id=run_id,
+        session_id=session_id,
+        user_id=user_id,
+        team_id=team.id,
+        team_name=team.name,
+        metadata=run_context.metadata,
+        session_state=run_context.session_state,
+        input=run_input,
+    )
 
-        # Create a new run_response for this attempt
-        run_response = TeamRunOutput(
-            run_id=run_id,
-            session_id=session_id,
-            user_id=user_id,
-            team_id=team.id,
-            team_name=team.name,
-            metadata=run_context.metadata,
-            session_state=run_context.session_state,
-            input=run_input,
-        )
+    run_response.model = team.model.id if team.model is not None else None
+    run_response.model_provider = team.model.provider if team.model is not None else None
 
-        run_response.model = team.model.id if team.model is not None else None
-        run_response.model_provider = team.model.provider if team.model is not None else None
-
-        # Start the run metrics timer, to calculate the run duration
-        run_response.metrics = RunMetrics()
-        run_response.metrics.start_timer()
-    except Exception:
-        cleanup_run(run_id)
-        raise
+    # Start the run metrics timer, to calculate the run duration
+    run_response.metrics = RunMetrics()
+    run_response.metrics.start_timer()
 
     if opts.stream:
         return _run_stream(
@@ -2204,9 +2237,12 @@ async def _arun_tasks(
     # if cancel fires before the message list is built.
     run_messages: Optional[RunMessages] = None
 
+    registration: Optional[RunRegistration] = None
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
+        registration = await aregister_run(
+            run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
+        )
 
         # Setup session
         team_session = await _asetup_session(
@@ -2526,17 +2562,20 @@ async def _arun_tasks(
         return run_response
 
     finally:
-        _disconnect_connectable_tools(team)
-        await _disconnect_mcp_tools(team)
-        # Cancel background tasks on error
-        for task in (memory_task, learning_task):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-        await acleanup_run(run_response.run_id)  # type: ignore
+        try:
+            _disconnect_connectable_tools(team)
+            await _disconnect_mcp_tools(team)
+            # Cancel background tasks on error
+            for task in (memory_task, learning_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
 
     return run_response
 
@@ -2591,9 +2630,12 @@ async def _arun_tasks_stream(
     # if cancel fires before the message list is built.
     run_messages: Optional[RunMessages] = None
 
+    registration: Optional[RunRegistration] = None
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
+        registration = await aregister_run(
+            run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
+        )
 
         # Setup session
         team_session = await _asetup_session(
@@ -3103,24 +3145,26 @@ async def _arun_tasks_stream(
         yield run_error
 
     finally:
-        _disconnect_connectable_tools(team)
-        await _disconnect_mcp_tools(team)
+        try:
+            _disconnect_connectable_tools(team)
+            await _disconnect_mcp_tools(team)
 
-        # Cancel background tasks on error
-        if memory_task is not None and not memory_task.done():
-            memory_task.cancel()
-            try:
-                await memory_task
-            except asyncio.CancelledError:
-                pass
-        if learning_task is not None and not learning_task.done():
-            learning_task.cancel()
-            try:
-                await learning_task
-            except asyncio.CancelledError:
-                pass
-
-        await acleanup_run(run_response.run_id)  # type: ignore
+            # Cancel background tasks on error
+            if memory_task is not None and not memory_task.done():
+                memory_task.cancel()
+                try:
+                    await memory_task
+                except asyncio.CancelledError:
+                    pass
+            if learning_task is not None and not learning_task.done():
+                learning_task.cancel()
+                try:
+                    await learning_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
 
 
 async def _arun(
@@ -3194,9 +3238,12 @@ async def _arun(
     memory_task = None
     learning_task = None
 
+    registration: Optional[RunRegistration] = None
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
+        registration = await aregister_run(
+            run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
+        )
 
         # Setup session: read/create, load state, resolve dependencies
         team_session = await _asetup_session(
@@ -3515,26 +3562,27 @@ async def _arun(
 
                 return run_response
     finally:
-        # Always disconnect connectable tools
-        _disconnect_connectable_tools(team)
-        await _disconnect_mcp_tools(team)
+        try:
+            # Always disconnect connectable tools
+            _disconnect_connectable_tools(team)
+            await _disconnect_mcp_tools(team)
 
-        # Cancel background task on error (await_for_open_threads handles waiting on success)
-        if memory_task is not None and not memory_task.done():
-            memory_task.cancel()
-            try:
-                await memory_task
-            except asyncio.CancelledError:
-                pass
-        if learning_task is not None and not learning_task.done():
-            learning_task.cancel()
-            try:
-                await learning_task
-            except asyncio.CancelledError:
-                pass
-
-        # Always clean up the run tracking
-        await acleanup_run(run_response.run_id)  # type: ignore
+            # Cancel background task on error (await_for_open_threads handles waiting on success)
+            if memory_task is not None and not memory_task.done():
+                memory_task.cancel()
+                try:
+                    await memory_task
+                except asyncio.CancelledError:
+                    pass
+            if learning_task is not None and not learning_task.done():
+                learning_task.cancel()
+                try:
+                    await learning_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
 
     return run_response
 
@@ -3563,13 +3611,10 @@ async def _arun_background(
     from agno.team._session import asave_run, asave_session
     from agno.team._storage import _aread_or_create_session, _update_metadata
 
-    # 1. Register the run for cancellation tracking (before spawning the task)
-    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
-
-    # 2. Set status to PENDING
+    # 1. Set status to PENDING
     run_response.status = RunStatus.pending
 
-    # 3. Persist the PENDING run so polling can find it immediately. The row stands until the
+    # 2. Persist the PENDING run so polling can find it immediately. The row stands until the
     # terminal write, so its media is offloaded first.
     team_session = await _aread_or_create_session(team, session_id=session_id, user_id=user_id)
     _update_metadata(team, session=team_session)
@@ -3603,12 +3648,22 @@ async def _arun_background(
         storage_run = await abuild_full_run_storage_copy(team, run_response, session_id) if full_run else run_response
         await apersist_run_transition(team, "team", session_id, storage_run, user_id=user_id, full_run=full_run)
 
-    _spawn_background(
-        _execute_background(run_response, execute, transition, slot_factory=background_run_slot),
-        session_id=session_id,
-        run_id=run_response.run_id,
-        user_id=user_id,
-    )
+    # Registered as executing once accepted, right before the task that owns the registration from
+    # here and releases it on every exit
+    registration = await aregister_run(run_context.run_id, session_id=session_id, user_id=user_id)
+    try:
+        _spawn_background(
+            _execute_background(
+                run_response, execute, transition, slot_factory=background_run_slot, registration=registration
+            ),
+            session_id=session_id,
+            run_id=run_response.run_id,
+            user_id=user_id,
+            registration=registration,
+        )
+    except BaseException:
+        await arelease_run(registration)
+        raise
     return run_response
 
 
@@ -3662,7 +3717,6 @@ async def _arun_background_stream(
 
     from agno.run.background import _BackgroundStream, _execute_background, _spawn_background
 
-    await aregister_run(run_id, session_id=session_id, user_id=user_id)
     transport = _BackgroundStream(run_response)
     await transport.register()
 
@@ -3690,19 +3744,28 @@ async def _arun_background_stream(
         storage_run = await abuild_full_run_storage_copy(team, run_response, session_id) if full_run else run_response
         await apersist_run_transition(team, "team", session_id, storage_run, user_id=user_id, full_run=full_run)
 
-    _spawn_background(
-        _execute_background(
-            run_response,
-            execute,
-            transition,
-            on_running=transport.running,
-            on_terminal=transport.complete,
-            slot_factory=background_run_slot,
-        ),
-        session_id=session_id,
-        run_id=run_response.run_id,
-        user_id=user_id,
-    )
+    # Registered as executing once accepted, right before the task that owns the registration from
+    # here and releases it on every exit
+    registration = await aregister_run(run_id, session_id=session_id, user_id=user_id)
+    try:
+        _spawn_background(
+            _execute_background(
+                run_response,
+                execute,
+                transition,
+                on_running=transport.running,
+                on_terminal=transport.complete,
+                slot_factory=background_run_slot,
+                registration=registration,
+            ),
+            session_id=session_id,
+            run_id=run_response.run_id,
+            user_id=user_id,
+            registration=registration,
+        )
+    except BaseException:
+        await arelease_run(registration)
+        raise
     pump = transport.pump(SSE_KEEPALIVE_INTERVAL_SECONDS)
     try:
         async for item in pump:
@@ -3786,9 +3849,12 @@ async def _arun_stream(
     memory_task = None
     learning_task = None
 
+    registration: Optional[RunRegistration] = None
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
+        registration = await aregister_run(
+            run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
+        )
 
         # Setup session: read/create, load state, resolve dependencies
         team_session = await _asetup_session(
@@ -4232,26 +4298,27 @@ async def _arun_stream(
                 yield run_error
 
     finally:
-        # Always disconnect connectable tools
-        _disconnect_connectable_tools(team)
-        await _disconnect_mcp_tools(team)
+        try:
+            # Always disconnect connectable tools
+            _disconnect_connectable_tools(team)
+            await _disconnect_mcp_tools(team)
 
-        # Cancel background task on error (await_for_thread_tasks_stream handles waiting on success)
-        if memory_task is not None and not memory_task.done():
-            memory_task.cancel()
-            try:
-                await memory_task
-            except asyncio.CancelledError:
-                pass
-        if learning_task is not None and not learning_task.done():
-            learning_task.cancel()
-            try:
-                await learning_task
-            except asyncio.CancelledError:
-                pass
-
-        # Always clean up the run tracking
-        await acleanup_run(run_response.run_id)  # type: ignore
+            # Cancel background task on error (await_for_thread_tasks_stream handles waiting on success)
+            if memory_task is not None and not memory_task.done():
+                memory_task.cancel()
+                try:
+                    await memory_task
+                except asyncio.CancelledError:
+                    pass
+            if learning_task is not None and not learning_task.done():
+                learning_task.cancel()
+                try:
+                    await learning_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
 
 
 def arun_dispatch(  # type: ignore
@@ -4967,10 +5034,6 @@ def _persist_cancelled_team_run_in_background(
         try:
             with running_as_workflow_step(team, workflow_id):
                 await _acleanup_and_store(team, run_response=run_response, session=session, run_context=run_context)
-            # The _arun finally also cleans up, but on a disconnect that await can be
-            # re-cancelled; clean up here too so the run is never left tracked.
-            if run_response.run_id:
-                await acleanup_run(run_response.run_id)
         except Exception as store_err:
             log_warning(f"Failed to persist cancelled run: {store_err}")
 
@@ -8470,8 +8533,6 @@ def _continue_run(
     from agno.team._telemetry import log_team_telemetry
     from agno.utils.events import create_team_run_continued_event
 
-    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
-
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
     run_response.metrics.resume_timer(run_response.created_at)
@@ -8486,6 +8547,7 @@ def _continue_run(
 
     team.model = cast(Model, team.model)
 
+    registration = register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
     try:
         num_attempts = team.retries + 1
         for attempt in range(num_attempts):
@@ -8635,8 +8697,11 @@ def _continue_run(
                 _cleanup_and_store(team, run_response=run_response, session=session)
                 return run_response
     finally:
-        _disconnect_connectable_tools(team)
-        cleanup_run(run_response.run_id)  # type: ignore
+        try:
+            _disconnect_connectable_tools(team)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
     return run_response
 
 
@@ -8666,12 +8731,11 @@ def _continue_run_stream(
     from agno.team._telemetry import log_team_telemetry
     from agno.utils.events import create_team_run_continued_event
 
-    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
-
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
     run_response.metrics.resume_timer(run_response.created_at)
 
+    registration = register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
     try:
         num_attempts = team.retries + 1
         for attempt in range(num_attempts):
@@ -8925,8 +8989,11 @@ def _continue_run_stream(
                 if yield_run_output:
                     yield run_response
     finally:
-        _disconnect_connectable_tools(team)
-        cleanup_run(run_response.run_id)  # type: ignore
+        try:
+            _disconnect_connectable_tools(team)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
 
 
 def _as_run_status(value: Union[RunStatus, str, None]) -> Union[RunStatus, str, None]:
@@ -9208,7 +9275,9 @@ async def _acontinue_run_background_stream(
                     f"Failed to persist cancelled state for background continue-run stream {_run_id}",
                     exc_info=True,
                 )
-            await acleanup_run(_run_id)
+            # A cancel that came before the continue registered is kept as an intent: drop it, unless
+            # a registration of the run id executes it now
+            await aclear_cancellation(_run_id)
         except Exception as e:
             producer_error = e
             refused = isinstance(e, RunNotContinuableError)
@@ -9643,6 +9712,7 @@ async def _acontinue_run(
     # skipped and the run would complete without the leader ever being called.
     routed_member_results: List[str] = []
 
+    registration: Optional[RunRegistration] = None
     try:
         num_attempts = team.retries + 1
         for attempt in range(num_attempts):
@@ -9784,7 +9854,7 @@ async def _acontinue_run(
                     # loop run with whatever messages survived. Same as sync.
                     _did_snapshot_dispatch = True
 
-                await aregister_run(
+                registration = await aregister_run(
                     run_response.run_id,  # type: ignore[arg-type]
                     session_id=run_response.session_id,
                     user_id=run_response.user_id,
@@ -10092,10 +10162,12 @@ async def _acontinue_run(
                 return run_response
 
     finally:
-        _disconnect_connectable_tools(team)
-        await _disconnect_mcp_tools(team)  # type: ignore
-        if run_response and run_response.run_id:
-            await acleanup_run(run_response.run_id)
+        try:
+            _disconnect_connectable_tools(team)
+            await _disconnect_mcp_tools(team)  # type: ignore
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
     return run_response  # type: ignore
 
 
@@ -10143,6 +10215,7 @@ async def _acontinue_run_stream(
     requirements_applied = False
     routed_member_results: List[str] = []
 
+    registration: Optional[RunRegistration] = None
     try:
         num_attempts = team.retries + 1
         for attempt in range(num_attempts):
@@ -10284,7 +10357,7 @@ async def _acontinue_run_stream(
                     # loop run with whatever messages survived. Same as sync.
                     _did_snapshot_dispatch = True
 
-                await aregister_run(
+                registration = await aregister_run(
                     run_response.run_id,  # type: ignore[arg-type]
                     session_id=run_response.session_id,
                     user_id=run_response.user_id,
@@ -10851,7 +10924,9 @@ async def _acontinue_run_stream(
                     yield run_response
 
     finally:
-        _disconnect_connectable_tools(team)
-        await _disconnect_mcp_tools(team)  # type: ignore
-        if run_response and run_response.run_id:
-            await acleanup_run(run_response.run_id)
+        try:
+            _disconnect_connectable_tools(team)
+            await _disconnect_mcp_tools(team)  # type: ignore
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)

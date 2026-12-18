@@ -452,7 +452,7 @@ class TestQueuedCancelWithoutRunResponse:
             patch("agno.team._storage._update_metadata"),
             patch("agno.team._session.asave_session", new_callable=AsyncMock) as mock_save,
             patch("agno.os.event_streams.get_event_stream", return_value=mock_stream),
-            patch("agno.team._run.acleanup_run", new_callable=AsyncMock),
+            patch("agno.team._run.aclear_cancellation", new_callable=AsyncMock),
         ):
             mock_slot.return_value.__aenter__ = AsyncMock(side_effect=RunCancelledException("r-1"))
             mock_slot.return_value.__aexit__ = AsyncMock()

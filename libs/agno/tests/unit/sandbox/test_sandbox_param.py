@@ -525,13 +525,13 @@ async def test_cancellation_registration_is_cleaned_up(coordinator, sandbox, mon
     import agno.run.cancel as cancel
 
     cleaned = []
-    original = cancel.acleanup_run
+    original = cancel.arelease_run
 
-    async def record(run_id):
-        cleaned.append(run_id)
-        await original(run_id)
+    async def record(registration):
+        cleaned.append(registration.run_id)
+        await original(registration)
 
-    monkeypatch.setattr(cancel, "acleanup_run", record)
+    monkeypatch.setattr(cancel, "arelease_run", record)
     agent = ClaudeAgent(id="coder", sandbox=sandbox)
     await agent.arun("hello", session_id="s1", run_id="direct")
     stream = agent.arun("hello", session_id="s1", run_id="streamed", stream=True)
@@ -539,6 +539,52 @@ async def test_cancellation_registration_is_cleaned_up(coordinator, sandbox, mon
         break
     await stream.aclose()
     assert cleaned == ["direct", "streamed"]
+    assert cancel.executing_runs("s1") == []
+
+
+@pytest.mark.asyncio
+async def test_a_sandboxed_run_executes_for_its_session_and_person(coordinator, sandbox, monkeypatch):
+    import agno.run.cancel as cancel
+
+    seen = []
+    arun, astream = coordinator.arun, coordinator.astream
+
+    async def recording_arun(session_id, **execution):
+        seen.append(cancel.executing_runs("s-sbx"))
+        return await arun(session_id, **execution)
+
+    async def recording_astream(session_id, **execution):
+        seen.append(cancel.executing_runs("s-sbx"))
+        async for value in astream(session_id, **execution):
+            yield value
+
+    monkeypatch.setattr(coordinator, "arun", recording_arun)
+    monkeypatch.setattr(coordinator, "astream", recording_astream)
+    agent = ClaudeAgent(id="coder", sandbox=sandbox)
+    await agent.arun("hello", session_id="s-sbx", user_id="u", run_id="direct")
+    async for _ in agent.arun("hello", session_id="s-sbx", user_id="u", run_id="streamed", stream=True):
+        pass
+    assert seen == [
+        [cancel.ExecutingRun("direct", "s-sbx", "u")],
+        [cancel.ExecutingRun("streamed", "s-sbx", "u")],
+    ]
+    assert cancel.executing_runs("s-sbx") == []
+
+
+@pytest.mark.asyncio
+async def test_a_stream_whose_setup_fails_is_not_left_executing(coordinator, sandbox, monkeypatch):
+    import agno.run.cancel as cancel
+
+    def broken(session_id, **execution):
+        raise RuntimeError("no runtime")
+
+    monkeypatch.setattr(coordinator, "astream", broken)
+    agent = ClaudeAgent(id="coder", sandbox=sandbox)
+    with pytest.raises(RuntimeError, match="no runtime"):
+        async for _ in agent.arun("hello", session_id="s-setup", run_id="setup-fails", stream=True):
+            pass
+    assert cancel.executing_runs("s-setup") == []
+    assert "setup-fails" not in cancel.get_active_runs()
 
 
 @pytest.mark.parametrize("operation", ["login_api_key", "alogin_api_key", "compact", "acompact"])

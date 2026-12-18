@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import inspect
 from dataclasses import dataclass
 from datetime import datetime
 from os import getenv
@@ -63,20 +64,25 @@ from agno.run.agent import (
 from agno.run.agent import (
     RunErrorEvent as AgentRunErrorEvent,
 )
+from agno.run.background import spawn
 from agno.run.cancel import (
-    acancel_run as acancel_run_global,
-)
-from agno.run.cancel import (
+    RunIds,
     acleanup_member_runs,
     acleanup_run,
+    aclear_cancellation,
     aget_member_run_ids,
     araise_if_cancelled,
     aregister_run,
+    arelease_run,
     cleanup_member_runs,
     cleanup_run,
     get_member_run_ids,
     raise_if_cancelled,
-    register_run,
+    registered_execution,
+    release_when_done,
+)
+from agno.run.cancel import (
+    acancel_run as acancel_run_global,
 )
 from agno.run.cancel import (
     cancel_run as cancel_run_global,
@@ -167,6 +173,27 @@ from agno.workflow.utils import (
 
 # Set to prevent background tasks from being garbage-collected
 _workflow_background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _workflow_run_ids(call: "inspect.BoundArguments") -> RunIds:
+    """The (run, session, person) a workflow execution runs for, from its arguments."""
+    response = call.arguments.get("workflow_run_response")
+    context = call.arguments.get("run_context")
+    session = call.arguments.get("session")
+    run_id = getattr(response, "run_id", None) or getattr(context, "run_id", None)
+    session_id = (
+        getattr(response, "session_id", None)
+        or getattr(context, "session_id", None)
+        or call.arguments.get("session_id")
+        or getattr(session, "session_id", None)
+    )
+    user_id = (
+        getattr(response, "user_id", None)
+        or getattr(context, "user_id", None)
+        or call.arguments.get("user_id")
+        or getattr(session, "user_id", None)
+    )
+    return run_id, session_id, user_id
 
 
 def _link_steps_to_db(steps: Any, db: Any) -> None:
@@ -1960,14 +1987,17 @@ class Workflow:
                 session.upsert_run(run=workflow_run_response)
                 await self._apersist_session_and_run(session=session, run=workflow_run_response)
                 if workflow_run_response.run_id:
-                    await acleanup_run(workflow_run_response.run_id)
                     await acleanup_member_runs(workflow_run_response.run_id)
             except Exception as store_err:
                 log_warning(f"Failed to persist cancelled run: {store_err}")
 
-        task = asyncio.create_task(_persist())
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
+        spawn(
+            _persist(),
+            session_id=workflow_run_response.session_id or session.session_id,
+            run_id=workflow_run_response.run_id,
+            user_id=workflow_run_response.user_id or session.user_id,
+            keep=_workflow_background_tasks,
+        )
 
     def _db_persists_runs_separately(self) -> bool:
         """True when the db adapter has its own runs storage, so the session row carries no runs.
@@ -2953,6 +2983,7 @@ class Workflow:
                 partial_step_content += event.content
         return partial_step_content
 
+    @registered_execution(_workflow_run_ids)
     def _execute(
         self,
         session: WorkflowSession,
@@ -3301,6 +3332,7 @@ class Workflow:
 
         return workflow_run_response
 
+    @registered_execution(_workflow_run_ids)
     def _execute_stream(
         self,
         session: WorkflowSession,
@@ -3942,6 +3974,7 @@ class Workflow:
 
         return workflow_session, _session_state, session_metadata
 
+    @registered_execution(_workflow_run_ids)
     async def _aexecute(
         self,
         session_id: str,
@@ -3957,7 +3990,6 @@ class Workflow:
         """Execute a specific pipeline by name asynchronously"""
         from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
 
-        await aregister_run(run_context.run_id)
         # Read existing session from database. run_context is already resolved at this
         # point, so the session-metadata snapshot cannot reach this run's metadata here;
         # arun() pre-reads the session for that when the DB is sync.
@@ -4305,6 +4337,7 @@ class Workflow:
 
         return workflow_run_response
 
+    @registered_execution(_workflow_run_ids)
     async def _aexecute_stream(
         self,
         session_id: str,
@@ -4320,8 +4353,6 @@ class Workflow:
     ) -> AsyncIterator[WorkflowRunOutputEvent]:
         """Execute a specific pipeline by name with event streaming"""
         from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
-
-        await aregister_run(run_context.run_id)
 
         # Read existing session from database. run_context is already resolved at this
         # point, so the session-metadata snapshot cannot reach this run's metadata here;
@@ -4986,9 +5017,6 @@ class Workflow:
             metadata=resolved["metadata"],
         )
 
-        # Register the run for cancellation tracking before spawning the detached task
-        await aregister_run(run_context.run_id)
-
         self._prepare_steps()
 
         # Create workflow run response with PENDING status
@@ -5091,7 +5119,6 @@ class Workflow:
                     # with the agent/team twins): the atomic primitive raises
                     # rather than silently falling back, so this is reachable
                     log_error(f"Failed to persist cancelled state for background run {run_id}", exc_info=True)
-                await acleanup_run(run_id)
             except asyncio.CancelledError:
                 # Task-level shutdown, not run-cancellation: best-effort persist
                 # so pollers are not left with a stuck PENDING/RUNNING run
@@ -5125,22 +5152,36 @@ class Workflow:
                     full_run=True,
                 )
             finally:
-                from agno.run.background import _notify_run_requester
+                try:
+                    # The run stops executing before its bookkeeping, on every exit
+                    await arelease_run(registration)
+                finally:
+                    from agno.run.background import _notify_run_requester
 
-                _notify_run_requester(
-                    ended_run if isinstance(ended_run, WorkflowRunOutput) else workflow_run_response,
-                    # A WorkflowAgent that runs its workflow stores a run without the starting metadata.
-                    started_with=workflow_run_response.metadata,
-                )
+                    _notify_run_requester(
+                        ended_run if isinstance(ended_run, WorkflowRunOutput) else workflow_run_response,
+                        # A WorkflowAgent that runs its workflow stores a run without the starting metadata.
+                        started_with=workflow_run_response.metadata,
+                    )
 
-        # Create and start asyncio task
-        loop = asyncio.get_running_loop()
-        task = loop.create_task(
-            execute_workflow_background(),
-            name=f"workflow-background-{workflow_run_response.run_id}",
-        )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
+        # Registered as executing once accepted, right before the task that owns the registration from
+        # here and releases it on every exit
+        registration = await aregister_run(run_context.run_id, session_id=session_id, user_id=user_id)
+        try:
+            release_when_done(
+                spawn(
+                    execute_workflow_background(),
+                    session_id=session_id,
+                    run_id=workflow_run_response.run_id,
+                    user_id=user_id,
+                    keep=_workflow_background_tasks,
+                    name=f"workflow-background-{workflow_run_response.run_id}",
+                ),
+                registration,
+            )
+        except BaseException:
+            await arelease_run(registration)
+            raise
 
         # Return SAME object that will be updated by background execution
         return workflow_run_response
@@ -5196,9 +5237,6 @@ class Workflow:
             dependencies=resolved["dependencies"],
             metadata=resolved["metadata"],
         )
-
-        # Register the run for cancellation tracking before spawning the detached task
-        await aregister_run(run_context.run_id)
 
         self._prepare_steps()
 
@@ -5373,7 +5411,6 @@ class Workflow:
                         f"Failed to persist cancelled state for background stream run {run_context.run_id}",
                         exc_info=True,
                     )
-                await acleanup_run(run_context.run_id)
             except Exception as e:
                 logger.exception("Background streaming workflow execution failed")
                 workflow_run_response.status = RunStatus.error
@@ -5388,27 +5425,43 @@ class Workflow:
                     full_run=True,
                 )
             finally:
-                if slot_held:
-                    await slot_cm.__aexit__(None, None, None)
-
-                # Mark run terminal in the event stream and wake all tails
-                # (shielded to survive task cancellation). A pause is terminal
-                # for THIS attempt; the continue-run resumes the stream.
                 try:
-                    await asyncio.shield(
-                        event_stream.complete_run(publish_run_id, workflow_run_response.status or RunStatus.completed)
-                    )
-                except (Exception, asyncio.CancelledError):
-                    log_warning(f"Failed to mark workflow run {publish_run_id} as completed in event stream")
+                    # The run stops executing before its bookkeeping, on every exit
+                    await arelease_run(registration)
+                finally:
+                    if slot_held:
+                        await slot_cm.__aexit__(None, None, None)
 
-        # Create and start asyncio task for background streaming execution
-        loop = asyncio.get_running_loop()
-        task = loop.create_task(
-            execute_workflow_background_stream(),
-            name=f"workflow-background-stream-ws-{workflow_run_response.run_id}",
-        )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
+                    # Mark run terminal in the event stream and wake all tails
+                    # (shielded to survive task cancellation). A pause is terminal
+                    # for THIS attempt; the continue-run resumes the stream.
+                    try:
+                        await asyncio.shield(
+                            event_stream.complete_run(
+                                publish_run_id, workflow_run_response.status or RunStatus.completed
+                            )
+                        )
+                    except (Exception, asyncio.CancelledError):
+                        log_warning(f"Failed to mark workflow run {publish_run_id} as completed in event stream")
+
+        # Registered as executing once accepted, right before the task that owns the registration from
+        # here and releases it on every exit
+        registration = await aregister_run(run_context.run_id, session_id=session_id, user_id=user_id)
+        try:
+            release_when_done(
+                spawn(
+                    execute_workflow_background_stream(),
+                    session_id=session_id,
+                    run_id=workflow_run_response.run_id,
+                    user_id=user_id,
+                    keep=_workflow_background_tasks,
+                    name=f"workflow-background-stream-ws-{workflow_run_response.run_id}",
+                ),
+                registration,
+            )
+        except BaseException:
+            await arelease_run(registration)
+            raise
 
         # Return SAME object that will be updated by background execution
         return workflow_run_response
@@ -5464,9 +5517,6 @@ class Workflow:
             workflow_name=self.name,
             dependencies=dependencies,
         )
-
-        # Register the run for cancellation tracking before spawning the detached task
-        await aregister_run(run_context.run_id)
 
         self._prepare_steps()
 
@@ -5620,7 +5670,6 @@ class Workflow:
                     log_error(
                         f"Failed to persist cancelled state for background stream workflow run {run_id}", exc_info=True
                     )
-                await acleanup_run(run_id)
             except Exception:
                 log_error(f"Background stream workflow run {run_id} failed", exc_info=True)
                 # Persist ERROR status
@@ -5636,30 +5685,46 @@ class Workflow:
                     )
 
             finally:
-                if slot_held:
-                    await slot_cm.__aexit__(None, None, None)
-
-                # Signal primary queue FIRST — unblocks the original client
                 try:
-                    await sse_queue.put(None)
-                except Exception:
-                    log_warning(f"Failed to signal primary queue for workflow run {run_id} completion")
+                    # The run stops executing before its bookkeeping, on every exit
+                    await arelease_run(registration)
+                finally:
+                    if slot_held:
+                        await slot_cm.__aexit__(None, None, None)
 
-                # Mark run terminal in the event stream and wake all tails
-                # (shielded to survive task cancellation)
-                try:
-                    await asyncio.shield(
-                        event_stream.complete_run(run_id, workflow_run_response.status or RunStatus.completed)
-                    )
-                except (Exception, asyncio.CancelledError):
-                    log_warning(f"Failed to mark workflow run {run_id} as completed in event stream")
+                    # Signal primary queue FIRST — unblocks the original client
+                    try:
+                        await sse_queue.put(None)
+                    except Exception:
+                        log_warning(f"Failed to signal primary queue for workflow run {run_id} completion")
 
-        task = asyncio.create_task(
-            _background_producer(),
-            name=f"workflow-background-stream-{run_id}",
-        )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
+                    # Mark run terminal in the event stream and wake all tails
+                    # (shielded to survive task cancellation)
+                    try:
+                        await asyncio.shield(
+                            event_stream.complete_run(run_id, workflow_run_response.status or RunStatus.completed)
+                        )
+                    except (Exception, asyncio.CancelledError):
+                        log_warning(f"Failed to mark workflow run {run_id} as completed in event stream")
+
+        # Registered as executing once accepted, right before the task that owns the registration from
+        # here and releases it on every exit
+        registration = await aregister_run(run_id, session_id=session_id, user_id=user_id)
+        try:
+            release_when_done(
+                spawn(
+                    _background_producer(),
+                    session_id=session_id,
+                    run_id=run_id,
+                    user_id=user_id,
+                    keep=_workflow_background_tasks,
+                    name=f"workflow-background-stream-{run_id}",
+                ),
+                registration,
+            )
+        except BaseException:
+            await arelease_run(registration)
+            raise
 
         # Yield SSE strings from the queue. Emit SSE keepalive comments on idle
         # so proxies do not kill the connection while the run waits for a slot
@@ -6173,36 +6238,40 @@ class Workflow:
         if stream:
 
             async def _stream():
-                await aregister_run(run_context.run_id)
-                session, _ = await self._aload_session_for_workflow_agent(
-                    run_context.session_id, run_context.user_id, run_context.session_state
-                )
-                async for event in self._arun_workflow_agent_stream(
-                    agent_input=user_input,
-                    session=session,
-                    execution_input=execution_input,
-                    run_context=run_context,
-                    stream=stream,
-                    websocket_handler=websocket_handler,
-                    **kwargs,
+                async with await aregister_run(
+                    run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
                 ):
-                    yield event
+                    session, _ = await self._aload_session_for_workflow_agent(
+                        run_context.session_id, run_context.user_id, run_context.session_state
+                    )
+                    async for event in self._arun_workflow_agent_stream(
+                        agent_input=user_input,
+                        session=session,
+                        execution_input=execution_input,
+                        run_context=run_context,
+                        stream=stream,
+                        websocket_handler=websocket_handler,
+                        **kwargs,
+                    ):
+                        yield event
 
             return _stream()
         else:
 
             async def _execute():
-                await aregister_run(run_context.run_id)
-                session, _ = await self._aload_session_for_workflow_agent(
-                    run_context.session_id, run_context.user_id, run_context.session_state
-                )
-                return await self._arun_workflow_agent(
-                    agent_input=user_input,
-                    session=session,
-                    execution_input=execution_input,
-                    run_context=run_context,
-                    stream=stream,
-                )
+                async with await aregister_run(
+                    run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
+                ):
+                    session, _ = await self._aload_session_for_workflow_agent(
+                        run_context.session_id, run_context.user_id, run_context.session_state
+                    )
+                    return await self._arun_workflow_agent(
+                        agent_input=user_input,
+                        session=session,
+                        execution_input=execution_input,
+                        run_context=run_context,
+                        stream=stream,
+                    )
 
             return _execute()
 
@@ -7017,6 +7086,7 @@ class Workflow:
                 **kwargs,
             )
 
+    @registered_execution(_workflow_run_ids)
     def _continue_execute(
         self,
         session: WorkflowSession,
@@ -7868,6 +7938,7 @@ class Workflow:
         """Store executor response from continue_run in workflow run response."""
         pass  # step_executor_runs is already populated by the initial run
 
+    @registered_execution(_workflow_run_ids)
     def _continue_execute_stream(
         self,
         session: WorkflowSession,
@@ -9099,6 +9170,7 @@ class Workflow:
                 **kwargs,
             )
 
+    @registered_execution(_workflow_run_ids)
     async def _acontinue_execute(
         self,
         session: WorkflowSession,
@@ -9640,6 +9712,7 @@ class Workflow:
 
         return workflow_run_response
 
+    @registered_execution(_workflow_run_ids)
     async def _acontinue_execute_stream(
         self,
         session: WorkflowSession,
@@ -10567,7 +10640,9 @@ class Workflow:
                         exc_info=True,
                     )
                 if workflow_run_response.run_id:
-                    await acleanup_run(workflow_run_response.run_id)
+                    # A cancel that came before the continue registered is kept as an intent: drop it,
+                    # unless a registration of the run id executes it now
+                    await aclear_cancellation(workflow_run_response.run_id)
             except Exception as e:
                 logger.exception("Background continue streaming workflow execution failed")
                 workflow_run_response.status = RunStatus.error
@@ -10594,13 +10669,14 @@ class Workflow:
                 except (Exception, asyncio.CancelledError):
                     log_warning(f"Failed to mark workflow run {_continue_run_id} as completed in event stream")
 
-        loop = asyncio.get_running_loop()
-        task = loop.create_task(
+        spawn(
             _execute_continue_background(),
+            session_id=workflow_run_response.session_id or session.session_id,
+            run_id=workflow_run_response.run_id,
+            user_id=workflow_run_response.user_id or session.user_id,
+            keep=_workflow_background_tasks,
             name=f"workflow-continue-{workflow_run_response.run_id}",
         )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
 
         # Return SAME object that will be updated by background execution
         return workflow_run_response
@@ -10681,9 +10757,9 @@ class Workflow:
         if self.store_media and isinstance(self.media_storage, AsyncMediaStorage):
             raise ValueError("Cannot use sync run() with an AsyncMediaStorage. Use arun() instead.")
 
-        # Set the id for the run and register it immediately for cancellation tracking
+        # Set the id for the run. The execution registers it for cancellation tracking, once the session is
+        # resolved, for exactly as long as it runs (a stream once it is iterated)
         run_id = run_id or str(uuid4())
-        register_run(run_id)
 
         if input is None and self.input_schema is not None:
             raise ValueError("Input is required when input_schema is provided")

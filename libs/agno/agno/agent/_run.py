@@ -64,15 +64,17 @@ from agno.run.approval import (
 # See: https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task
 from agno.run.background import _background_tasks, spawn  # noqa: F401 - re-exported
 from agno.run.cancel import (
-    acancel_run as acancel_run_global,
-)
-from agno.run.cancel import (
-    acleanup_run,
+    RunRegistration,
+    aclear_cancellation,
     araise_if_cancelled,
     aregister_run,
-    cleanup_run,
+    arelease_run,
     raise_if_cancelled,
     register_run,
+    release_run,
+)
+from agno.run.cancel import (
+    acancel_run as acancel_run_global,
 )
 from agno.run.cancel import (
     cancel_run as cancel_run_global,
@@ -416,13 +418,13 @@ def _run(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    register_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_future = None
     learning_future = None
     agent_session: Optional[AgentSession] = None
 
+    registration = register_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     try:
         # Set up retry logic
         num_attempts = agent.retries + 1
@@ -763,19 +765,21 @@ def _run(
 
                 return run_response
     finally:
-        # Cancel background futures on error (wait_for_open_threads handles waiting on success)
-        for future in (memory_future, learning_future):
-            if future is not None and not future.done():
-                future.cancel()
-                try:
-                    future.result(timeout=0)
-                except Exception:
-                    pass
+        try:
+            # Cancel background futures on error (wait_for_open_threads handles waiting on success)
+            for future in (memory_future, learning_future):
+                if future is not None and not future.done():
+                    future.cancel()
+                    try:
+                        future.result(timeout=0)
+                    except Exception:
+                        pass
 
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always clean up the run tracking
-        cleanup_run(run_response.run_id)  # type: ignore
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
 
     return run_response
 
@@ -828,13 +832,13 @@ def _run_stream(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    register_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_future = None
     learning_future = None
     agent_session: Optional[AgentSession] = None
 
+    registration = register_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     try:
         # Set up retry logic
         num_attempts = agent.retries + 1
@@ -1313,19 +1317,21 @@ def _run_stream(
 
                 yield run_error
     finally:
-        # Cancel background futures on error (wait_for_thread_tasks_stream handles waiting on success)
-        for future in (memory_future, learning_future):
-            if future is not None and not future.done():
-                future.cancel()
-                try:
-                    future.result(timeout=0)
-                except Exception:
-                    pass
+        try:
+            # Cancel background futures on error (wait_for_thread_tasks_stream handles waiting on success)
+            for future in (memory_future, learning_future):
+                if future is not None and not future.done():
+                    future.cancel()
+                    try:
+                        future.result(timeout=0)
+                    except Exception:
+                        pass
 
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always clean up the run tracking
-        cleanup_run(run_response.run_id)  # type: ignore
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
 
 
 def run_dispatch(
@@ -1570,7 +1576,6 @@ async def _arun(
     from agno.agent._telemetry import alog_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_task = None
@@ -1580,6 +1585,9 @@ async def _arun(
     # Set up retry logic
     num_attempts = agent.retries + 1
 
+    registration = await aregister_run(
+        run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
+    )
     try:
         for attempt in range(num_attempts):
             if attempt > 0:
@@ -1943,27 +1951,28 @@ async def _arun(
 
                 return run_response
     finally:
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always disconnect MCP tools
-        await disconnect_mcp_tools(agent)
+        try:
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+            # Always disconnect MCP tools
+            await disconnect_mcp_tools(agent)
 
-        # Cancel background tasks on error (await_for_open_threads handles waiting on success)
-        if memory_task is not None and not memory_task.done():
-            memory_task.cancel()
-            try:
-                await memory_task
-            except asyncio.CancelledError:
-                pass
-        if learning_task is not None and not learning_task.done():
-            learning_task.cancel()
-            try:
-                await learning_task
-            except asyncio.CancelledError:
-                pass
-
-        # Always clean up the run tracking
-        await acleanup_run(run_response.run_id)  # type: ignore
+            # Cancel background tasks on error (await_for_open_threads handles waiting on success)
+            if memory_task is not None and not memory_task.done():
+                memory_task.cancel()
+                try:
+                    await memory_task
+                except asyncio.CancelledError:
+                    pass
+            if learning_task is not None and not learning_task.done():
+                learning_task.cancel()
+                try:
+                    await learning_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
 
     return run_response
 
@@ -1992,13 +2001,10 @@ async def _arun_background(
     from agno.agent._session import asave_run, asave_session
     from agno.agent._storage import aread_or_create_session, update_metadata
 
-    # 1. Register the run for cancellation tracking (before spawning the task)
-    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
-
-    # 2. Set status to PENDING
+    # 1. Set status to PENDING
     run_response.status = RunStatus.pending
 
-    # 3. Persist the PENDING run so polling can find it immediately. The row stands until the
+    # 2. Persist the PENDING run so polling can find it immediately. The row stands until the
     # terminal write, so its media is offloaded first.
     agent_session = await aread_or_create_session(agent, session_id=session_id, user_id=user_id)
     update_metadata(agent, session=agent_session)
@@ -2032,12 +2038,22 @@ async def _arun_background(
         storage_run = await abuild_full_run_storage_copy(agent, run_response, session_id) if full_run else run_response
         await apersist_run_transition(agent, "agent", session_id, storage_run, user_id=user_id, full_run=full_run)
 
-    _spawn_background(
-        _execute_background(run_response, execute, transition, slot_factory=background_run_slot),
-        session_id=session_id,
-        run_id=run_response.run_id,
-        user_id=user_id,
-    )
+    # Registered as executing once accepted, right before the task that owns the registration from
+    # here and releases it on every exit
+    registration = await aregister_run(run_context.run_id, session_id=session_id, user_id=user_id)
+    try:
+        _spawn_background(
+            _execute_background(
+                run_response, execute, transition, slot_factory=background_run_slot, registration=registration
+            ),
+            session_id=session_id,
+            run_id=run_response.run_id,
+            user_id=user_id,
+            registration=registration,
+        )
+    except BaseException:
+        await arelease_run(registration)
+        raise
     return run_response
 
 
@@ -2092,7 +2108,6 @@ async def _arun_background_stream(
 
     from agno.run.background import _BackgroundStream, _execute_background, _spawn_background
 
-    await aregister_run(run_id, session_id=session_id, user_id=user_id)
     transport = _BackgroundStream(run_response)
     await transport.register()
 
@@ -2121,19 +2136,28 @@ async def _arun_background_stream(
         storage_run = await abuild_full_run_storage_copy(agent, run_response, session_id) if full_run else run_response
         await apersist_run_transition(agent, "agent", session_id, storage_run, user_id=user_id, full_run=full_run)
 
-    _spawn_background(
-        _execute_background(
-            run_response,
-            execute,
-            transition,
-            on_running=transport.running,
-            on_terminal=transport.complete,
-            slot_factory=background_run_slot,
-        ),
-        session_id=session_id,
-        run_id=run_response.run_id,
-        user_id=user_id,
-    )
+    # Registered as executing once accepted, right before the task that owns the registration from
+    # here and releases it on every exit
+    registration = await aregister_run(run_id, session_id=session_id, user_id=user_id)
+    try:
+        _spawn_background(
+            _execute_background(
+                run_response,
+                execute,
+                transition,
+                on_running=transport.running,
+                on_terminal=transport.complete,
+                slot_factory=background_run_slot,
+                registration=registration,
+            ),
+            session_id=session_id,
+            run_id=run_response.run_id,
+            user_id=user_id,
+            registration=registration,
+        )
+    except BaseException:
+        await arelease_run(registration)
+        raise
     pump = transport.pump(SSE_KEEPALIVE_INTERVAL_SECONDS)
     try:
         async for item in pump:
@@ -2190,7 +2214,6 @@ async def _arun_stream(
     from agno.agent._telemetry import alog_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_task = None
@@ -2199,6 +2222,9 @@ async def _arun_stream(
 
     # Set up retry logic
     num_attempts = agent.retries + 1
+    registration = await aregister_run(
+        run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id
+    )
     try:
         for attempt in range(num_attempts):
             if attempt > 0:
@@ -2722,28 +2748,29 @@ async def _arun_stream(
                 # Yield the error event
                 yield run_error
     finally:
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always disconnect MCP tools
-        await disconnect_mcp_tools(agent)
+        try:
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+            # Always disconnect MCP tools
+            await disconnect_mcp_tools(agent)
 
-        # Cancel background tasks on error (await_for_thread_tasks_stream handles waiting on success)
-        if memory_task is not None and not memory_task.done():
-            memory_task.cancel()
-            try:
-                await memory_task
-            except asyncio.CancelledError:
-                pass
+            # Cancel background tasks on error (await_for_thread_tasks_stream handles waiting on success)
+            if memory_task is not None and not memory_task.done():
+                memory_task.cancel()
+                try:
+                    await memory_task
+                except asyncio.CancelledError:
+                    pass
 
-        if learning_task is not None and not learning_task.done():
-            learning_task.cancel()
-            try:
-                await learning_task
-            except asyncio.CancelledError:
-                pass
-
-        # Always clean up the run tracking
-        await acleanup_run(run_response.run_id)  # type: ignore
+            if learning_task is not None and not learning_task.done():
+                learning_task.cancel()
+                try:
+                    await learning_task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
 
 
 def arun_dispatch(  # type: ignore
@@ -3749,14 +3776,13 @@ def _continue_run(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import handle_tool_call_updates
 
-    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
-
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
     run_response.metrics.resume_timer(run_response.created_at)
 
     agent.model = cast(Model, agent.model)
 
+    registration = register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
     try:
         num_attempts = agent.retries + 1
         for attempt in range(num_attempts):
@@ -3938,10 +3964,12 @@ def _continue_run(
 
                 return run_response
     finally:
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always clean up the run tracking
-        cleanup_run(run_response.run_id)  # type: ignore
+        try:
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
     return run_response
 
 
@@ -3981,14 +4009,13 @@ def _continue_run_stream(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import handle_tool_call_updates_stream
 
-    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
-
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
     run_response.metrics.resume_timer(run_response.created_at)
 
     # Set up retry logic
     num_attempts = agent.retries + 1
+    registration = register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
     try:
         for attempt in range(num_attempts):
             try:
@@ -4257,10 +4284,12 @@ def _continue_run_stream(
 
                 yield run_error
     finally:
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always clean up the run tracking
-        cleanup_run(run_response.run_id)  # type: ignore
+        try:
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            release_run(registration)
 
 
 def acontinue_run_dispatch(  # type: ignore
@@ -4671,7 +4700,9 @@ async def _acontinue_run_background_stream(
                 log_error(
                     f"Failed to persist cancelled state for background continue-run stream {_run_id}", exc_info=True
                 )
-            await acleanup_run(_run_id)
+            # A cancel that came before the continue registered is kept as an intent: drop it, unless
+            # a registration of the run id executes it now
+            await aclear_cancellation(_run_id)
         except Exception:
             log_error(f"Background continue-run stream {_run_id} failed", exc_info=True)
             producer_terminal = RunStatus.error
@@ -4796,6 +4827,7 @@ async def _acontinue_run(
     agent_session: Optional[AgentSession] = None
 
     # Resolve retry parameters
+    registration: Optional[RunRegistration] = None
     try:
         num_attempts = agent.retries + 1
         for attempt in range(num_attempts):
@@ -5016,7 +5048,7 @@ async def _acontinue_run(
                 run_response.status = RunStatus.running
 
                 # Register run for cancellation tracking
-                await aregister_run(
+                registration = await aregister_run(
                     run_response.run_id,  # type: ignore[arg-type]
                     session_id=run_response.session_id,
                     user_id=run_response.user_id,
@@ -5264,14 +5296,14 @@ async def _acontinue_run(
                 return run_response  # type: ignore
 
     finally:
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always disconnect MCP tools
-        await disconnect_mcp_tools(agent)
-
-        # Always clean up the run tracking
-        if run_response is not None and run_response.run_id:
-            await acleanup_run(run_response.run_id)
+        try:
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+            # Always disconnect MCP tools
+            await disconnect_mcp_tools(agent)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
     return run_response  # type: ignore
 
 
@@ -5329,6 +5361,7 @@ async def _acontinue_run_stream(
     agent_session: Optional[AgentSession] = None
 
     # Resolve retry parameters
+    registration: Optional[RunRegistration] = None
     try:
         num_attempts = agent.retries + 1
         for attempt in range(num_attempts):
@@ -5547,7 +5580,7 @@ async def _acontinue_run_stream(
                 run_response.status = RunStatus.running
 
                 # Register run for cancellation tracking
-                await aregister_run(
+                registration = await aregister_run(
                     run_response.run_id,  # type: ignore[arg-type]
                     session_id=run_response.session_id,
                     user_id=run_response.user_id,
@@ -5923,15 +5956,14 @@ async def _acontinue_run_stream(
                 # Yield the error event
                 yield run_error
     finally:
-        # Always disconnect connectable tools
-        disconnect_connectable_tools(agent)
-        # Always disconnect MCP tools
-        await disconnect_mcp_tools(agent)
-
-        # Always clean up the run tracking
-        cleanup_run_id = run_response.run_id if run_response and run_response.run_id is not None else run_id
-        if cleanup_run_id is not None:
-            await acleanup_run(cleanup_run_id)
+        try:
+            # Always disconnect connectable tools
+            disconnect_connectable_tools(agent)
+            # Always disconnect MCP tools
+            await disconnect_mcp_tools(agent)
+        finally:
+            # The run stops executing here; released on every exit, whatever the cleanup above raised
+            await arelease_run(registration)
 
 
 # ---------------------------------------------------------------------------
@@ -6368,10 +6400,6 @@ def _persist_cancelled_run_in_background(
                     run_context=run_context,
                     user_id=user_id,
                 )
-            # The _arun finally also cleans up, but on a disconnect that await can be
-            # re-cancelled; clean up here too so the run is never left tracked.
-            if run_response.run_id:
-                await acleanup_run(run_response.run_id)
         except Exception as store_err:
             log_warning(f"Failed to persist cancelled run: {store_err}")
 

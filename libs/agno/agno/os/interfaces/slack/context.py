@@ -19,6 +19,7 @@ from agno.os.interfaces.slack.helpers import (
 )
 from agno.os.interfaces.slack.runs import SlackRuns
 from agno.os.interfaces.slack.security import resolve_signing_secret, resolve_token
+from agno.run.background import retag_current_task
 from agno.team import RemoteTeam
 from agno.utils.log import log_warning
 
@@ -229,6 +230,8 @@ async def resolve_context(
     # Direct messages have no channel name
     if event.get("channel_type") not in ("im", "mpim"):
         event_context.channel_name = await ctx.lookup_cache.channel_name(client, event_context.channel)
+    # The handler's detached task works for this session and run from here
+    retag_current_task(session_id=event_context.session_id, run_id=event_context.run_id, user_id=event_context.user_id)
     return event_context
 
 
@@ -262,6 +265,8 @@ async def event_context_from_run(
     if not owner and not ctx.resolve_user_identity and (ctx.users is None or ctx.authorize_senders):
         # Without identity resolution the run's user is the Slack id itself
         owner = user_id
+    # The handler's detached task works for this stored run's session from here
+    retag_current_task(session_id=session_id or None, run_id=getattr(run_output, "run_id", None), user_id=user_id)
     return EventContext(
         run_id=getattr(run_output, "run_id", None) or "",
         session_id=session_id,

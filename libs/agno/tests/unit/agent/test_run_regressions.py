@@ -1148,7 +1148,7 @@ async def test_cancel_of_hitl_continue_while_waiting_for_a_slot_is_paused():
         patch("agno.agent._session.asave_session", new_callable=AsyncMock),
         patch("agno.agent._session.asave_run", new_callable=AsyncMock),
         patch("agno.os.event_streams.get_event_stream", return_value=stream),
-        patch("agno.agent._run.acleanup_run", new_callable=AsyncMock),
+        patch("agno.agent._run.aclear_cancellation", new_callable=AsyncMock),
     ):
         mock_slot.return_value.__aenter__ = AsyncMock(side_effect=RunCancelledException("r-1"))
         mock_slot.return_value.__aexit__ = AsyncMock()
