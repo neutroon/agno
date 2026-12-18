@@ -62,7 +62,7 @@ from agno.run.approval import (
 
 # Strong references to background tasks so they aren't garbage-collected mid-execution.
 # See: https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task
-from agno.run.background import _background_tasks
+from agno.run.background import RUN_TASK, STORE_TASK, _background_tasks, spawn  # noqa: F401 - re-exported
 from agno.run.cancel import (
     acancel_run as acancel_run_global,
 )
@@ -2032,7 +2032,12 @@ async def _arun_background(
         storage_run = await abuild_full_run_storage_copy(agent, run_response, session_id) if full_run else run_response
         await apersist_run_transition(agent, "agent", session_id, storage_run, user_id=user_id, full_run=full_run)
 
-    _spawn_background(_execute_background(run_response, execute, transition, slot_factory=background_run_slot))
+    _spawn_background(
+        _execute_background(run_response, execute, transition, slot_factory=background_run_slot),
+        session_id=session_id,
+        run_id=run_response.run_id,
+        user_id=user_id,
+    )
     return run_response
 
 
@@ -2124,7 +2129,10 @@ async def _arun_background_stream(
             on_running=transport.running,
             on_terminal=transport.complete,
             slot_factory=background_run_slot,
-        )
+        ),
+        session_id=session_id,
+        run_id=run_response.run_id,
+        user_id=user_id,
     )
     pump = transport.pump(SSE_KEEPALIVE_INTERVAL_SECONDS)
     try:
@@ -4717,9 +4725,7 @@ async def _acontinue_run_background_stream(
             except (Exception, asyncio.CancelledError):
                 log_warning(f"Failed to mark continue-run {_run_id} as completed in event stream")
 
-    task = asyncio.create_task(_background_producer())
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    spawn(_background_producer(), kind=RUN_TASK, session_id=session_id, run_id=_run_id, user_id=user_id)
 
     # 4. Yield SSE strings from the queue. Emit SSE keepalive comments on idle
     # so proxies do not kill the connection while the run waits for a slot (or
@@ -6361,9 +6367,13 @@ def _persist_cancelled_run_in_background(
         except Exception as store_err:
             log_warning(f"Failed to persist cancelled run: {store_err}")
 
-    task = asyncio.create_task(_persist())
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    spawn(
+        _persist(),
+        kind=STORE_TASK,
+        session_id=run_response.session_id or getattr(session, "session_id", None),
+        run_id=run_response.run_id,
+        user_id=run_response.user_id,
+    )
 
 
 # ---------------------------------------------------------------------------

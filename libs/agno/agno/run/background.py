@@ -2,8 +2,9 @@
 
 import asyncio
 import json
-from contextvars import ContextVar
 from contextlib import suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Union
 
 from agno.exceptions import RunCancelledException
@@ -135,10 +136,85 @@ async def anotify_continued_run_requester(component: Any, run_id: str, session_i
         log_error(f"Could not tell a conversation that continued run {run_id} ended", exc_info=True)
 
 
-def _spawn_background(coro: Awaitable[None]) -> None:
+@dataclass(frozen=True)
+class BackgroundTask:
+    """What a detached task on ``_background_tasks`` works on.
+
+    ``kind`` is ``"run"`` for a task that executes a run (a background run, the producer of a
+    resumable continue) and ``"store"`` for one that only stores a run that has ended (a
+    cancelled or disconnected run's final write). A task of either kind may still write its
+    session, so a caller that deletes or rewrites a session waits for it; only a ``"run"`` task
+    is a run a cancel can stop. ``task`` is the task itself, for a caller that acts when it ends
+    (``task.add_done_callback``).
+    """
+
+    kind: str
+    session_id: Optional[str]
+    run_id: Optional[str]
+    user_id: Optional[str] = None
+    task: Optional["asyncio.Future[Any]"] = field(default=None, compare=False, repr=False)
+
+
+RUN_TASK = "run"
+STORE_TASK = "store"
+
+# The tags of the detached tasks still on ``_background_tasks``, by task. A task leaves when it ends.
+_task_tags: Dict["asyncio.Future[Any]", BackgroundTask] = {}
+
+
+def _forget(task: "asyncio.Future[Any]") -> None:
+    _background_tasks.discard(task)  # type: ignore[arg-type]
+    _task_tags.pop(task, None)
+
+
+def spawn(
+    coro: Awaitable[Any],
+    *,
+    kind: str,
+    session_id: Optional[str],
+    run_id: Optional[str],
+    user_id: Optional[str] = None,
+) -> "asyncio.Future[Any]":
+    """Run ``coro`` on a detached task that the caller does not await, tagged with what it works on.
+
+    Every detached task of an agent or a team run goes through here, so ``pending_for_session``
+    and ``pending_tasks`` can say which session, run and person each one still works for. The
+    task is kept on ``_background_tasks`` until it ends, so it is never garbage-collected mid-way.
+    """
     task = asyncio.ensure_future(coro)
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    _background_tasks.add(task)  # type: ignore[arg-type]
+    _task_tags[task] = BackgroundTask(kind=kind, session_id=session_id, run_id=run_id, user_id=user_id, task=task)
+    task.add_done_callback(_forget)
+    return task
+
+
+def _running(task: "asyncio.Future[Any]") -> bool:
+    # A task whose event loop has closed never runs again, so it no longer works for anyone
+    return not task.done() and not task.get_loop().is_closed()
+
+
+def pending_tasks(kind: Optional[str] = None) -> List[BackgroundTask]:
+    """The tags of the detached tasks still running (of ``kind`` when given). Safe from any thread."""
+    return [tag for task, tag in list(_task_tags.items()) if _running(task) and (kind is None or tag.kind == kind)]
+
+
+def pending_for_session(session_id: Optional[str], kind: Optional[str] = None) -> List[BackgroundTask]:
+    """The tags of the detached tasks still running for this session (of ``kind`` when given): work
+    that may still write it. Safe from any thread."""
+    if session_id is None:
+        return []
+    return [tag for tag in pending_tasks(kind) if tag.session_id == session_id]
+
+
+def _spawn_background(
+    coro: Awaitable[None],
+    *,
+    session_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> None:
+    """A background run's detached task (``spawn`` with ``kind="run"``)."""
+    spawn(coro, kind=RUN_TASK, session_id=session_id, run_id=run_id, user_id=user_id)
 
 
 async def await_background_runs(timeout: Optional[float] = None) -> None:
