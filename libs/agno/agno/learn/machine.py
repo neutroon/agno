@@ -718,26 +718,30 @@ class LearningMachine:
         machine = self
 
         async def alearning_capture(run_output=None, agent=None, session=None, user_id=None, run_context=None) -> None:
-            import asyncio
-
             messages = list(getattr(run_output, "messages", None) or [])
             if not messages:
                 return
-            task = asyncio.create_task(
+            from agno.run.background import spawn
+
+            session_id = getattr(session, "session_id", None) if session is not None else None
+            # Tagged with the session it learns from (agno.run.background.pending_for_session)
+            spawn(
                 machine.aprocess(
                     messages=messages,
                     user_id=user_id,
-                    session_id=getattr(session, "session_id", None) if session is not None else None,
+                    session_id=session_id,
                     agent_id=getattr(agent, "id", None) if agent is not None else None,
                     team_id=getattr(agent, "team_id", None) if agent is not None else None,
                     run_context=run_context,
                     metadata=getattr(run_context, "metadata", None),
                     dependencies=getattr(run_context, "dependencies", None),
                     session_state=getattr(run_context, "session_state", None),
-                )
+                ),
+                session_id=session_id,
+                run_id=getattr(run_output, "run_id", None),
+                user_id=user_id,
+                keep=machine._capture_tasks,
             )
-            machine._capture_tasks.add(task)
-            task.add_done_callback(machine._capture_tasks.discard)
 
         return alearning_capture
 

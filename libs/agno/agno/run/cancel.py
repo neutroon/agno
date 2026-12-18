@@ -1,7 +1,9 @@
 """Run cancellation management."""
 
 import asyncio
-from typing import Dict, Set
+import threading
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Set
 
 from agno.run.cancellation_management.base import BaseRunCancellationManager
 from agno.run.cancellation_management.in_memory_cancellation_manager import InMemoryRunCancellationManager
@@ -56,14 +58,69 @@ def cancellation_manager_explicitly_set() -> bool:
     return _cancellation_manager_explicitly_set
 
 
-def register_run(run_id: str) -> None:
-    """Register a new run for cancellation tracking."""
+@dataclass(frozen=True)
+class ExecutingRun:
+    """A run this process executes now: registered for cancellation tracking and not yet cleaned up."""
+
+    run_id: str
+    session_id: Optional[str]
+    user_id: Optional[str]
+
+
+# The runs this process executes now, by run id: from register_run to cleanup_run. A run cleans up
+# when it ends or pauses, before any bookkeeping after it, so a run here is one a cancel stops. This
+# is local to the process whatever the cancellation manager: the manager also keeps the cancel of a
+# run it does not track, as an intent that cancels the run's next start.
+_executing: Dict[str, ExecutingRun] = {}
+# Taken by a cancel of an executing run across its check and its cancel, and by a cleanup when the
+# run leaves, so a cancel never lands after the run has ended (see cancel_executing_run)
+_executing_lock = threading.Lock()
+
+
+def _started(run_id: str, session_id: Optional[str], user_id: Optional[str]) -> None:
+    if run_id:
+        with _executing_lock:
+            _executing[run_id] = ExecutingRun(run_id=run_id, session_id=session_id, user_id=user_id)
+
+
+def _ended(run_id: str) -> None:
+    with _executing_lock:
+        _executing.pop(run_id, None)
+
+
+def register_run(run_id: str, *, session_id: Optional[str] = None, user_id: Optional[str] = None) -> None:
+    """Register a new run for cancellation tracking, as executing in this process for this session and person."""
     _cancellation_manager.register_run(run_id)
+    _started(run_id, session_id, user_id)
 
 
-async def aregister_run(run_id: str) -> None:
+async def aregister_run(run_id: str, *, session_id: Optional[str] = None, user_id: Optional[str] = None) -> None:
     """Register a new run for cancellation tracking (async version)."""
     await _cancellation_manager.aregister_run(run_id)
+    _started(run_id, session_id, user_id)
+
+
+def executing_runs(session_id: Optional[str] = None) -> List[ExecutingRun]:
+    """The runs this process executes now (of this session when given). Safe from any thread."""
+    with _executing_lock:
+        runs = list(_executing.values())
+    return runs if session_id is None else [r for r in runs if r.session_id == session_id]
+
+
+def cancel_executing_run(run_id: str) -> bool:
+    """Cancel this run only if this process executes it now; whether it did.
+
+    A cancel of a run that has ended or paused would be kept by the cancellation manager as an
+    intent that cancels the run's next start (its continue). The check and the cancel hold the
+    lock a cleanup takes, so a run that ends meanwhile is either cancelled before its cleanup
+    (which drops the cancel) or not cancelled at all. The manager's cancel runs synchronously
+    under the lock.
+    """
+    with _executing_lock:
+        if run_id not in _executing:
+            return False
+        _cancellation_manager.cancel_run(run_id)
+        return True
 
 
 def cancel_run(run_id: str) -> bool:
@@ -88,11 +145,14 @@ async def ais_cancelled(run_id: str) -> bool:
 
 def cleanup_run(run_id: str) -> None:
     """Clean up cancellation tracking for a completed run."""
+    # It stops executing first: a cancel after this is refused, one before it is dropped below
+    _ended(run_id)
     _cancellation_manager.cleanup_run(run_id)
 
 
 async def acleanup_run(run_id: str) -> None:
     """Clean up cancellation tracking for a completed run (async version)."""
+    _ended(run_id)
     await _cancellation_manager.acleanup_run(run_id)
 
 

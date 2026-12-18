@@ -1460,10 +1460,12 @@ class BaseExternalAgent:
             log_warning(f"Could not interrupt external run {run_id}: {error}")
 
     @asynccontextmanager
-    async def _run_cancellation(self, run_id: str) -> AsyncIterator[None]:
+    async def _run_cancellation(
+        self, run_id: str, session_id: Optional[str] = None, user_id: Optional[str] = None
+    ) -> AsyncIterator[None]:
         from agno.run.cancel import acleanup_run, ais_cancelled, araise_if_cancelled, aregister_run
 
-        await aregister_run(run_id)
+        await aregister_run(run_id, session_id=session_id, user_id=user_id)
         owner_token = _handle_owner.set(object())
 
         async def watch() -> None:
@@ -1771,7 +1773,7 @@ class BaseExternalAgent:
         # A busy agent likewise: refused here, not accepted and then stored as a failed run.
         await self._arefuse_if_busy()
         run = await self._aprepare_pending_run(run_id, session_id, user_id, input)
-        await aregister_run(run_id)
+        await aregister_run(run_id, session_id=session_id, user_id=user_id)
         transport = (
             _BackgroundStream(run, yield_run_output=yield_run_output, end_at_pause=self._uses_native_hitl)
             if stream
@@ -2404,7 +2406,7 @@ class BaseExternalAgent:
             timer = RunMetrics()
             timer.start_timer()
             try:
-                async with self._run_cancellation(run_id):
+                async with self._run_cancellation(run_id, session_id, user_id):
                     if refusal is not None:
                         # A team or workflow reads this as the member's failed run.
                         raise refusal
@@ -2629,7 +2631,7 @@ class BaseExternalAgent:
             timer = RunMetrics()
             timer.start_timer()
             try:
-                async with self._run_cancellation(run_id):
+                async with self._run_cancellation(run_id, session_id, user_id):
                     if refusal is not None:
                         raise refusal
                     num_attempts = self.retries + 1

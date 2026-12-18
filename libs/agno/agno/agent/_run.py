@@ -62,7 +62,7 @@ from agno.run.approval import (
 
 # Strong references to background tasks so they aren't garbage-collected mid-execution.
 # See: https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task
-from agno.run.background import RUN_TASK, STORE_TASK, _background_tasks, spawn  # noqa: F401 - re-exported
+from agno.run.background import _background_tasks, spawn  # noqa: F401 - re-exported
 from agno.run.cancel import (
     acancel_run as acancel_run_global,
 )
@@ -416,7 +416,7 @@ def _run(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    register_run(run_context.run_id)
+    register_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_future = None
@@ -828,7 +828,7 @@ def _run_stream(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    register_run(run_context.run_id)
+    register_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_future = None
@@ -1570,7 +1570,7 @@ async def _arun(
     from agno.agent._telemetry import alog_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    await aregister_run(run_context.run_id)
+    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_task = None
@@ -1993,7 +1993,7 @@ async def _arun_background(
     from agno.agent._storage import aread_or_create_session, update_metadata
 
     # 1. Register the run for cancellation tracking (before spawning the task)
-    await aregister_run(run_context.run_id)
+    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
 
     # 2. Set status to PENDING
     run_response.status = RunStatus.pending
@@ -2092,7 +2092,7 @@ async def _arun_background_stream(
 
     from agno.run.background import _BackgroundStream, _execute_background, _spawn_background
 
-    await aregister_run(run_id)
+    await aregister_run(run_id, session_id=session_id, user_id=user_id)
     transport = _BackgroundStream(run_response)
     await transport.register()
 
@@ -2190,7 +2190,7 @@ async def _arun_stream(
     from agno.agent._telemetry import alog_agent_telemetry
     from agno.agent._tools import determine_tools_for_model
 
-    await aregister_run(run_context.run_id)
+    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
     log_debug(f"Agent Run Start: {run_response.run_id}", center=True)
 
     memory_task = None
@@ -3749,7 +3749,7 @@ def _continue_run(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import handle_tool_call_updates
 
-    register_run(run_response.run_id)  # type: ignore
+    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
 
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
@@ -3981,7 +3981,7 @@ def _continue_run_stream(
     from agno.agent._telemetry import log_agent_telemetry
     from agno.agent._tools import handle_tool_call_updates_stream
 
-    register_run(run_response.run_id)  # type: ignore
+    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
 
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
@@ -4725,7 +4725,7 @@ async def _acontinue_run_background_stream(
             except (Exception, asyncio.CancelledError):
                 log_warning(f"Failed to mark continue-run {_run_id} as completed in event stream")
 
-    spawn(_background_producer(), kind=RUN_TASK, session_id=session_id, run_id=_run_id, user_id=user_id)
+    spawn(_background_producer(), session_id=session_id, run_id=_run_id, user_id=user_id)
 
     # 4. Yield SSE strings from the queue. Emit SSE keepalive comments on idle
     # so proxies do not kill the connection while the run waits for a slot (or
@@ -5016,7 +5016,11 @@ async def _acontinue_run(
                 run_response.status = RunStatus.running
 
                 # Register run for cancellation tracking
-                await aregister_run(run_response.run_id)  # type: ignore
+                await aregister_run(
+                    run_response.run_id,  # type: ignore[arg-type]
+                    session_id=run_response.session_id,
+                    user_id=run_response.user_id,
+                )
 
                 # 7. Handle the updated tools
                 messages_before = len(run_messages.messages)
@@ -5543,7 +5547,11 @@ async def _acontinue_run_stream(
                 run_response.status = RunStatus.running
 
                 # Register run for cancellation tracking
-                await aregister_run(run_response.run_id)  # type: ignore
+                await aregister_run(
+                    run_response.run_id,  # type: ignore[arg-type]
+                    session_id=run_response.session_id,
+                    user_id=run_response.user_id,
+                )
 
                 # Start the Run by yielding a RunContinued event
                 if stream_events:
@@ -6369,7 +6377,6 @@ def _persist_cancelled_run_in_background(
 
     spawn(
         _persist(),
-        kind=STORE_TASK,
         session_id=run_response.session_id or getattr(session, "session_id", None),
         run_id=run_response.run_id,
         user_id=run_response.user_id,

@@ -57,7 +57,7 @@ from agno.run.agent import (
 # Strong references to background tasks so they aren't garbage-collected mid-execution.
 # See: https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task
 # One registry for every detached run, shared with agents, so AgentOS shutdown drains one set.
-from agno.run.background import RUN_TASK, STORE_TASK, _background_tasks, spawn  # noqa: E402, F401 - re-exported
+from agno.run.background import _background_tasks, spawn  # noqa: E402, F401 - re-exported
 from agno.run.cancel import (
     acancel_run as acancel_run_global,
 )
@@ -2009,7 +2009,7 @@ def run_dispatch(
 
     try:
         # Register run for cancellation tracking (after validation succeeds)
-        register_run(run_id)  # type: ignore
+        register_run(run_id, session_id=session_id, user_id=user_id)  # type: ignore[arg-type]
 
         # Normalise hook & guardrails
         if not team._hooks_normalised:
@@ -2206,7 +2206,7 @@ async def _arun_tasks(
 
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id)
+        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
 
         # Setup session
         team_session = await _asetup_session(
@@ -2593,7 +2593,7 @@ async def _arun_tasks_stream(
 
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id)
+        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
 
         # Setup session
         team_session = await _asetup_session(
@@ -3196,7 +3196,7 @@ async def _arun(
 
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id)
+        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
 
         # Setup session: read/create, load state, resolve dependencies
         team_session = await _asetup_session(
@@ -3564,7 +3564,7 @@ async def _arun_background(
     from agno.team._storage import _aread_or_create_session, _update_metadata
 
     # 1. Register the run for cancellation tracking (before spawning the task)
-    await aregister_run(run_context.run_id)
+    await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
 
     # 2. Set status to PENDING
     run_response.status = RunStatus.pending
@@ -3662,7 +3662,7 @@ async def _arun_background_stream(
 
     from agno.run.background import _BackgroundStream, _execute_background, _spawn_background
 
-    await aregister_run(run_id)
+    await aregister_run(run_id, session_id=session_id, user_id=user_id)
     transport = _BackgroundStream(run_response)
     await transport.register()
 
@@ -3788,7 +3788,7 @@ async def _arun_stream(
 
     try:
         # Register run for cancellation tracking
-        await aregister_run(run_context.run_id)
+        await aregister_run(run_context.run_id, session_id=run_context.session_id, user_id=run_context.user_id)
 
         # Setup session: read/create, load state, resolve dependencies
         team_session = await _asetup_session(
@@ -4976,7 +4976,6 @@ def _persist_cancelled_team_run_in_background(
 
     spawn(
         _persist(),
-        kind=STORE_TASK,
         session_id=run_response.session_id or getattr(session, "session_id", None),
         run_id=run_response.run_id,
         user_id=run_response.user_id,
@@ -8471,7 +8470,7 @@ def _continue_run(
     from agno.team._telemetry import log_team_telemetry
     from agno.utils.events import create_team_run_continued_event
 
-    register_run(run_response.run_id)  # type: ignore
+    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
 
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
@@ -8667,7 +8666,7 @@ def _continue_run_stream(
     from agno.team._telemetry import log_team_telemetry
     from agno.utils.events import create_team_run_continued_event
 
-    register_run(run_response.run_id)  # type: ignore
+    register_run(run_response.run_id, session_id=run_response.session_id, user_id=run_response.user_id)  # type: ignore[arg-type]
 
     # Resume the run metrics timer: the run's duration runs from its start to its end, the wait included
     run_response.metrics = run_response.metrics or RunMetrics()
@@ -9391,7 +9390,7 @@ async def _acontinue_run_background_stream(
             except (Exception, asyncio.CancelledError):
                 log_warning(f"Failed to mark continue-run {_run_id} as completed in event stream")
 
-    spawn(_background_producer(), kind=RUN_TASK, session_id=session_id, run_id=_run_id, user_id=user_id)
+    spawn(_background_producer(), session_id=session_id, run_id=_run_id, user_id=user_id)
 
     # 4. Yield SSE strings from the queue. Emit SSE keepalive comments on idle
     # so proxies do not kill the connection while the run waits for a slot (or
@@ -9785,7 +9784,11 @@ async def _acontinue_run(
                     # loop run with whatever messages survived. Same as sync.
                     _did_snapshot_dispatch = True
 
-                await aregister_run(run_response.run_id)  # type: ignore
+                await aregister_run(
+                    run_response.run_id,  # type: ignore[arg-type]
+                    session_id=run_response.session_id,
+                    user_id=run_response.user_id,
+                )
 
                 # Emit RunContinued event (matching streaming variant behaviour)
                 from agno.utils.events import create_team_run_continued_event
@@ -10281,7 +10284,11 @@ async def _acontinue_run_stream(
                     # loop run with whatever messages survived. Same as sync.
                     _did_snapshot_dispatch = True
 
-                await aregister_run(run_response.run_id)  # type: ignore
+                await aregister_run(
+                    run_response.run_id,  # type: ignore[arg-type]
+                    session_id=run_response.session_id,
+                    user_id=run_response.user_id,
+                )
 
                 run_response.requirements = _reclaim_own_requirements(
                     team, run_response.requirements, run_response.run_id

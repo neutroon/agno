@@ -422,10 +422,11 @@ async def arun(agent: "BaseExternalAgent", input: Any, **kwargs: Any) -> RunOutp
     # A workflow step or a team member waits its turn for a busy agent; any other run is refused.
     wait_for_turn = bool(kwargs.pop("_wait_for_turn", False))
     execution = _execution(agent, input, kwargs)
-    await aregister_run(execution["run_id"])
+    session_id = kwargs.get("session_id") or str(uuid4())
+    await aregister_run(execution["run_id"], session_id=session_id, user_id=kwargs.get("user_id"))
     try:
         async with agent._asubscription_slot(wait=wait_for_turn, run_id=execution["run_id"]):
-            run = await coordinator(agent).arun(kwargs.get("session_id") or str(uuid4()), **execution)
+            run = await coordinator(agent).arun(session_id, **execution)
     finally:
         await acleanup_run(execution["run_id"])
     # The runtime returns structured output as JSON; parse it into the caller's schema as the host path does.
@@ -438,9 +439,10 @@ async def astream(agent: "BaseExternalAgent", input: Any, **kwargs: Any) -> Asyn
 
     wait_for_turn = bool(kwargs.pop("_wait_for_turn", False))
     execution = _execution(agent, input, kwargs)
-    await aregister_run(execution["run_id"])
+    session_id = kwargs.get("session_id") or str(uuid4())
+    await aregister_run(execution["run_id"], session_id=session_id, user_id=kwargs.get("user_id"))
     runner = coordinator(agent)
-    iterator = runner.astream(kwargs.get("session_id") or str(uuid4()), **execution)
+    iterator = runner.astream(session_id, **execution)
     events: List[Dict[str, Any]] = []
     skipped = {event.value for event in agent.events_to_skip or []}
     try:

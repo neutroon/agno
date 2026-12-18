@@ -12,14 +12,7 @@ from agno.models.base import Model
 from agno.models.response import ModelResponse
 from agno.run import background
 from agno.run.agent import RunOutput
-from agno.run.background import (
-    RUN_TASK,
-    STORE_TASK,
-    BackgroundTask,
-    pending_for_session,
-    pending_tasks,
-    spawn,
-)
+from agno.run.background import BackgroundTask, pending_for_session, pending_tasks, spawn
 from agno.run.base import RunStatus
 from agno.run.team import TeamRunOutput
 from agno.session import AgentSession, TeamSession
@@ -72,17 +65,15 @@ async def test_a_spawned_task_is_tagged_until_it_ends():
     async def work() -> None:
         await gate.wait()
 
-    task = spawn(work(), kind=RUN_TASK, session_id="s1", run_id="r1", user_id="u1")
-    other = spawn(work(), kind=STORE_TASK, session_id="s2", run_id="r2")
+    task = spawn(work(), session_id="s1", run_id="r1", user_id="u1")
+    other = spawn(work(), session_id="s2", run_id="r2")
     assert task in background._background_tasks
-    assert pending_for_session("s1") == [BackgroundTask(RUN_TASK, "s1", "r1", "u1")]
+    assert pending_for_session("s1") == [BackgroundTask("s1", "r1", "u1")]
     # the tag carries the task, for a caller that acts when it ends
     assert pending_for_session("s1")[0].task is task
-    assert pending_for_session("s2", kind=RUN_TASK) == []
-    assert pending_for_session("s2", kind=STORE_TASK) == [BackgroundTask(STORE_TASK, "s2", "r2", None)]
+    assert pending_for_session("s2") == [BackgroundTask("s2", "r2", None)]
     assert pending_for_session(None) == []
-    assert {t.run_id for t in pending_tasks(RUN_TASK)} >= {"r1"}
-    assert "r2" not in {t.run_id for t in pending_tasks(RUN_TASK)}
+    assert {t.run_id for t in pending_tasks()} >= {"r1", "r2"}
     gate.set()
     await asyncio.gather(task, other)
     assert pending_for_session("s1") == [] and pending_for_session("s2") == []
@@ -93,7 +84,7 @@ def test_a_task_whose_loop_has_closed_is_not_pending():
     loop = asyncio.new_event_loop()
     try:
         task = loop.create_future()
-        background._task_tags[task] = BackgroundTask(RUN_TASK, "s-closed", "r-closed", task=task)
+        background._task_tags[task] = BackgroundTask("s-closed", "r-closed", task=task)
         assert pending_for_session("s-closed") != []
     finally:
         loop.close()
@@ -112,8 +103,8 @@ async def test_a_failed_or_cancelled_task_leaves_no_tag():
     async def wait() -> None:
         await asyncio.sleep(10)
 
-    failed = spawn(fail(), kind=RUN_TASK, session_id="s3", run_id="r3")
-    stopped = spawn(wait(), kind=RUN_TASK, session_id="s3", run_id="r4")
+    failed = spawn(fail(), session_id="s3", run_id="r3")
+    stopped = spawn(wait(), session_id="s3", run_id="r4")
     stopped.cancel()
     await asyncio.gather(failed, stopped, return_exceptions=True)
     assert pending_for_session("s3") == []
@@ -138,7 +129,7 @@ async def test_a_team_background_run_is_tagged_with_its_session_run_and_person(t
         pending = await team.arun("hi", background=True, session_id=session_id, user_id="11:101", run_id=run_id)
         assert pending.status == RunStatus.pending
     await _until(lambda: pending_for_session(session_id))
-    assert pending_for_session(session_id) == [BackgroundTask(RUN_TASK, session_id, run_id, "11:101")]
+    assert pending_for_session(session_id) == [BackgroundTask(session_id, run_id, "11:101")]
     assert pending_for_session(str(uuid4())) == []
     gate.set()
     if stream:
@@ -160,7 +151,7 @@ async def test_an_agent_background_run_is_tagged_with_its_session_run_and_person
     else:
         await agent.arun("hi", background=True, session_id=session_id, user_id="u", run_id=run_id)
     await _until(lambda: pending_for_session(session_id))
-    assert pending_for_session(session_id) == [BackgroundTask(RUN_TASK, session_id, run_id, "u")]
+    assert pending_for_session(session_id) == [BackgroundTask(session_id, run_id, "u")]
     gate.set()
     if stream:
         await first
@@ -191,9 +182,9 @@ async def test_the_store_of_a_cancelled_run_is_tagged(monkeypatch):
     _persist_cancelled_team_run_in_background(
         team, TeamRunOutput(run_id="rt", user_id="v"), TeamSession(session_id="st")
     )
-    assert pending_for_session("sa") == [BackgroundTask(STORE_TASK, "sa", "ra", "u")]
+    assert pending_for_session("sa") == [BackgroundTask("sa", "ra", "u")]
     # a run output without its session id is tagged with the session it is stored in
-    assert pending_for_session("st") == [BackgroundTask(STORE_TASK, "st", "rt", "v")]
+    assert pending_for_session("st") == [BackgroundTask("st", "rt", "v")]
     gate.set()
     await _until(lambda: not pending_for_session("sa") and not pending_for_session("st"))
 
@@ -237,7 +228,7 @@ async def test_a_resumable_continue_is_tagged_while_it_runs(component):
         )
         reading = asyncio.ensure_future(chunks.__anext__())
         await _until(lambda: bool(seen))
-        assert seen[0] == [BackgroundTask(RUN_TASK, "s-c", "r-c", "w")]
+        assert seen[0] == [BackgroundTask("s-c", "r-c", "w")]
         gate.set()
         try:
             await reading
@@ -256,6 +247,10 @@ async def test_an_external_agents_background_run_is_tagged(tmp_path):
     run_id = str(uuid4())
     await agent.arun("go", background=True, run_id=run_id, session_id="s-e", user_id="x")
     await asyncio.wait_for(agent.started.wait(), 2)
-    assert pending_for_session("s-e") == [BackgroundTask(RUN_TASK, "s-e", run_id, "x")]
+    assert pending_for_session("s-e") == [BackgroundTask("s-e", run_id, "x")]
+    from agno.run.cancel import ExecutingRun, executing_runs
+
+    # the run it executes, for this session and person
+    assert executing_runs("s-e") == [ExecutingRun(run_id, "s-e", "x")]
     agent.release.set()
     await _until(lambda: not pending_for_session("s-e"))
