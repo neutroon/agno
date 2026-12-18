@@ -63,6 +63,7 @@ from agno.run.agent import (
 from agno.run.agent import (
     RunErrorEvent as AgentRunErrorEvent,
 )
+from agno.run.background import spawn
 from agno.run.cancel import (
     acancel_run as acancel_run_global,
 )
@@ -1965,9 +1966,15 @@ class Workflow:
             except Exception as store_err:
                 log_warning(f"Failed to persist cancelled run: {store_err}")
 
-        task = asyncio.create_task(_persist())
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
+        # Tagged with the session the store writes, the run and its person
+        # (agno.run.background.pending_for_session)
+        spawn(
+            _persist(),
+            session_id=getattr(session, "session_id", None) or workflow_run_response.session_id,
+            run_id=workflow_run_response.run_id,
+            user_id=workflow_run_response.user_id or getattr(session, "user_id", None),
+            keep=_workflow_background_tasks,
+        )
 
     def _db_persists_runs_separately(self) -> bool:
         """True when the db adapter has its own runs storage, so the session row carries no runs.
@@ -5134,13 +5141,15 @@ class Workflow:
                 )
 
         # Create and start asyncio task
-        loop = asyncio.get_running_loop()
-        task = loop.create_task(
+        # Tagged with the run's session, run and person (agno.run.background.pending_for_session)
+        spawn(
             execute_workflow_background(),
+            session_id=workflow_run_response.session_id,
+            run_id=workflow_run_response.run_id,
+            user_id=workflow_run_response.user_id,
+            keep=_workflow_background_tasks,
             name=f"workflow-background-{workflow_run_response.run_id}",
         )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
 
         # Return SAME object that will be updated by background execution
         return workflow_run_response
@@ -5402,13 +5411,15 @@ class Workflow:
                     log_warning(f"Failed to mark workflow run {publish_run_id} as completed in event stream")
 
         # Create and start asyncio task for background streaming execution
-        loop = asyncio.get_running_loop()
-        task = loop.create_task(
+        # Tagged with the run's session, run and person (agno.run.background.pending_for_session)
+        spawn(
             execute_workflow_background_stream(),
+            session_id=workflow_run_response.session_id,
+            run_id=workflow_run_response.run_id,
+            user_id=workflow_run_response.user_id,
+            keep=_workflow_background_tasks,
             name=f"workflow-background-stream-ws-{workflow_run_response.run_id}",
         )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
 
         # Return SAME object that will be updated by background execution
         return workflow_run_response
@@ -5654,12 +5665,15 @@ class Workflow:
                 except (Exception, asyncio.CancelledError):
                     log_warning(f"Failed to mark workflow run {run_id} as completed in event stream")
 
-        task = asyncio.create_task(
+        # Tagged with the run's session, run and person (agno.run.background.pending_for_session)
+        spawn(
             _background_producer(),
+            session_id=workflow_run_response.session_id,
+            run_id=workflow_run_response.run_id,
+            user_id=workflow_run_response.user_id,
+            keep=_workflow_background_tasks,
             name=f"workflow-background-stream-{run_id}",
         )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
 
         # Yield SSE strings from the queue. Emit SSE keepalive comments on idle
         # so proxies do not kill the connection while the run waits for a slot
@@ -10594,13 +10608,16 @@ class Workflow:
                 except (Exception, asyncio.CancelledError):
                     log_warning(f"Failed to mark workflow run {_continue_run_id} as completed in event stream")
 
-        loop = asyncio.get_running_loop()
-        task = loop.create_task(
+        # Tagged with the session it writes (the one loaded, whatever id the run carries), the run
+        # and its person (agno.run.background.pending_for_session)
+        spawn(
             _execute_continue_background(),
+            session_id=session.session_id,
+            run_id=workflow_run_response.run_id,
+            user_id=workflow_run_response.user_id or session.user_id,
+            keep=_workflow_background_tasks,
             name=f"workflow-continue-{workflow_run_response.run_id}",
         )
-        _workflow_background_tasks.add(task)
-        task.add_done_callback(_workflow_background_tasks.discard)
 
         # Return SAME object that will be updated by background execution
         return workflow_run_response

@@ -1822,7 +1822,10 @@ class BaseExternalAgent:
                 on_running=transport.running if transport else None,
                 on_terminal=transport.complete if transport else None,
                 on_failure=failure,
-            )
+            ),
+            session_id=session_id,
+            run_id=run_id,
+            user_id=user_id,
         )
         return transport if transport is not None else run
 
