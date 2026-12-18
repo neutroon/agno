@@ -1993,9 +1993,9 @@ class Workflow:
 
         spawn(
             _persist(),
-            session_id=workflow_run_response.session_id or session.session_id,
+            session_id=workflow_run_response.session_id or getattr(session, "session_id", None),
             run_id=workflow_run_response.run_id,
-            user_id=workflow_run_response.user_id or session.user_id,
+            user_id=workflow_run_response.user_id or getattr(session, "user_id", None),
             keep=_workflow_background_tasks,
         )
 
@@ -10671,9 +10671,9 @@ class Workflow:
 
         spawn(
             _execute_continue_background(),
-            session_id=workflow_run_response.session_id or session.session_id,
+            session_id=workflow_run_response.session_id or getattr(session, "session_id", None),
             run_id=workflow_run_response.run_id,
-            user_id=workflow_run_response.user_id or session.user_id,
+            user_id=workflow_run_response.user_id or getattr(session, "user_id", None),
             keep=_workflow_background_tasks,
             name=f"workflow-continue-{workflow_run_response.run_id}",
         )
