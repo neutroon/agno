@@ -573,6 +573,8 @@ def test_a_registration_never_released_expires_and_is_logged(monkeypatch):
     warnings: list = []
     monkeypatch.setattr(cancel.logger, "warning", lambda message, *a, **k: warnings.append(message))
     monkeypatch.setattr(cancel.get_cancellation_manager(), "ttl_seconds", 60)
+    # The scan's schedule is restored after the test, so its jump in time does not carry over
+    monkeypatch.setattr(cancel, "_next_purge", 0.0)
     run_id = str(uuid4())
     register_run(run_id, session_id="s-ttl")
     assert executing_runs("s-ttl")
@@ -1400,3 +1402,37 @@ async def test_an_accepted_background_run_executes_for_its_session_before_its_ta
     await _until(lambda: not pending_for_session(session_id))
     assert seen[:1] == [[(session_id, "u")]]
     assert executing_runs(session_id) == []
+
+
+def test_many_registrations_held_at_once_stay_cheap():
+    """Registering stays constant-time with many runs held: the leak backstop scans the records
+    once per interval, not on every registration."""
+    import time as clock
+
+    registrations = []
+    started = clock.monotonic()
+    for i in range(20000):
+        registrations.append(register_run(f"r-many-{i}", session_id="s-many"))
+    elapsed = clock.monotonic() - started
+    try:
+        assert len(executing_runs("s-many")) == 20000
+        assert elapsed < 10, elapsed
+    finally:
+        for registration in registrations:
+            registration.release()
+    assert executing_runs("s-many") == []
+
+
+def test_an_expired_registration_is_neither_listed_nor_cancelled_before_its_scan(monkeypatch):
+    import time as clock
+
+    monkeypatch.setattr(cancel.get_cancellation_manager(), "ttl_seconds", 60)
+    run_id = str(uuid4())
+    registration = register_run(run_id, session_id="s-ttl-wait")
+    now = clock.monotonic()
+    monkeypatch.setattr(cancel, "_next_purge", now + 3600)
+    monkeypatch.setattr(cancel.time, "monotonic", lambda: now + 61)
+    assert executing_runs("s-ttl-wait") == []
+    assert cancel_executing_run(run_id) is False and not is_cancelled(run_id)
+    registration.release()
+    assert run_id not in get_active_runs()

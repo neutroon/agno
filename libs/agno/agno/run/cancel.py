@@ -154,9 +154,20 @@ def _executing_ttl() -> float:
     return float("inf") if ttl is None else float(ttl)
 
 
+# How often, at most, the records are scanned for one whose release never came: a scan per
+# registration would make many runs registered at once quadratic
+_PURGE_INTERVAL_SECONDS = 60.0
+_next_purge = 0.0
+
+
 def _purge_expired() -> None:
-    """Drop records whose release never came. Must be called with _executing_lock held."""
+    """Drop records whose release never came, once per interval at most. Must be called with
+    _executing_lock held. Between scans an expired record is still left out of every answer."""
+    global _next_purge
     now = time.monotonic()
+    if now < _next_purge:
+        return
+    _next_purge = now + min(_executing_ttl(), _PURGE_INTERVAL_SECONDS)
     for run_id, registration in list(_executing.items()):
         if registration.expires_at <= now:
             del _executing[run_id]
@@ -304,7 +315,8 @@ def executing_runs(session_id: Optional[str] = None) -> List[ExecutingRun]:
     """The runs this process executes now (of this session when given). Safe from any thread."""
     with _executing_lock:
         _purge_expired()
-        runs = [registration.record for registration in _executing.values()]
+        now = time.monotonic()
+        runs = [registration.record for registration in _executing.values() if registration.expires_at > now]
     return runs if session_id is None else [r for r in runs if r.session_id == session_id]
 
 
@@ -411,8 +423,9 @@ def _begin_cancel(run_id: str) -> Optional[RunRegistration]:
     with _executing_lock:
         _purge_expired()
         registration = _executing.get(run_id)
-        if registration is not None:
-            registration._cancels += 1
+        if registration is None or registration.expires_at <= time.monotonic():
+            return None
+        registration._cancels += 1
         return registration
 
 
