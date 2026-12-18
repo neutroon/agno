@@ -1,10 +1,26 @@
 """Shared detached run execution and resumable SSE transport."""
 
 import asyncio
+import concurrent.futures
 import json
-from contextvars import ContextVar
+import threading
 from contextlib import suppress
-from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Union
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Union,
+)
 
 from agno.exceptions import RunCancelledException
 from agno.run.agent import (
@@ -82,11 +98,27 @@ def notify_requester(requested_from: Any, work: Dict[str, Any], authority: Optio
 
     try:
         for listener in list(_requester_listeners):
-            task = asyncio.ensure_future(tell(listener))
-            _requester_notices.add(task)
-            task.add_done_callback(_requester_notices.discard)
+            # A listener may write the conversation that asked (a finished-work report), so the
+            # notice holds that session until it ends
+            spawn(
+                tell(listener),
+                session_id=requested_from.get("session_id"),
+                run_id=_work_run_id(work),
+                user_id=requested_from.get("user_id"),
+                keep=_requester_notices,
+            )
     except Exception:
         log_error(f"Could not tell a conversation that {work.get('kind')} {work.get('id')} ended", exc_info=True)
+
+
+def _work_run_id(work: Dict[str, Any]) -> Optional[str]:
+    # The run the work ran as: a company task's notice names the task (`id`) and the queued job
+    # that ran it (`run_id`); a run's notice names the run (`id`)
+    for key in ("run_id", "id"):
+        value = work.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def _notify_run_requester(run: Any, started_with: Any = None, continued: bool = False) -> None:
@@ -135,10 +167,169 @@ async def anotify_continued_run_requester(component: Any, run_id: str, session_i
         log_error(f"Could not tell a conversation that continued run {run_id} ended", exc_info=True)
 
 
-def _spawn_background(coro: Awaitable[None]) -> None:
-    task = asyncio.ensure_future(coro)
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+@dataclass(frozen=True)
+class BackgroundTask:
+    """What a detached task works for: a session, the run it was started for and a person.
+
+    These detached tasks go through ``spawn`` and are tagged: a team's, an agent's or an external
+    agent's background run; a resumable continue's producer (team and agent); the store of a
+    cancelled or disconnected run (team, agent and workflow); a workflow's background run (plain,
+    SSE stream, websocket) and its websocket background continue; a queued job's execution and
+    the queue's requester notice for it; a continue's final bookkeeping
+    (``afinalize_continue_stream``); a requester notice (``notify_requester``); a learning capture
+    (async, and sync on the agent's background executor through ``tag_future``).
+    While one runs it may write its session, so a caller that deletes or rewrites a session waits
+    for it (``pending_for_session``).
+
+    The start of such a run is not tagged: the session reads and PENDING writes a background run
+    or continue makes before its task exists happen inside the caller's await of ``arun`` or
+    ``acontinue_run``, so the caller already owns that window, and ``spawn`` tags the task before
+    the start returns, so nothing falls between the two. Callers that delete sessions must also
+    track their own in-flight calls; a start is covered by the caller's await.
+
+    Not tagged: Slack event handlers (``SlackRuns.spawn``) and the Telegram and WhatsApp webhooks'
+    message turns (``BackgroundTasks.add_task(process_message)``), which learn their session only
+    once they run; pre- and post-hooks run in the background (``run_hooks_in_background``,
+    ``@hook(run_in_background=True)``), which FastAPI's BackgroundTasks runs after the response,
+    so tagging them would have to last as long as the response, which nothing here owns: a
+    caller must not enable them on sessions it deletes; a durable queued job (a sandboxed external
+    agent's background run among them) until a worker executes it, as it is then a stored ticket,
+    not a task; and tasks awaited by the run they belong to (team member streams, memory tasks
+    inside a run, the external agent's cancel watcher).
+
+    A tag is set when the task starts and says nothing of what the task does now: the run it names
+    may have ended (the task is storing it or finishing its bookkeeping), and a continue of a
+    completed run executes under a new id. ``task`` is the task itself, for a caller that acts when
+    it ends (``task.add_done_callback``).
+    """
+
+    session_id: Optional[str]
+    run_id: Optional[str]
+    user_id: Optional[str] = None
+    # The asyncio task, or the future of work on an executor thread (``tag_future``)
+    task: Optional[Union["asyncio.Future[Any]", "concurrent.futures.Future[Any]"]] = field(
+        default=None, compare=False, repr=False
+    )
+
+
+# Guards `_task_tags`: tasks on any event loop and executor threads add and remove entries, and
+# `pending_tasks` is read from any thread. Never held across an await.
+_tags_lock = threading.Lock()
+# The tags of the detached work still running, by its task (or, for work on an executor thread,
+# its future). An entry leaves when the work ends, or once its event loop has closed. The dict
+# also keeps a strong reference, so a task is never garbage-collected mid-way.
+_task_tags: Dict[Any, BackgroundTask] = {}
+
+
+def _closed(task: Any) -> bool:
+    # An asyncio task whose event loop has closed never runs again, so it no longer works for anyone
+    return isinstance(task, asyncio.Future) and task.get_loop().is_closed()
+
+
+def _prune() -> None:
+    # Under `_tags_lock`: drop the tags of tasks whose event loop closed before they ended, as
+    # their done callbacks never run. A `keep` set belongs to its owner, who iterates it without
+    # this lock, so it is left as it is.
+    for task in [task for task in _task_tags if _closed(task)]:
+        del _task_tags[task]
+
+
+def spawn(
+    coro: Coroutine[Any, Any, Any],
+    *,
+    session_id: Optional[str],
+    run_id: Optional[str],
+    user_id: Optional[str] = None,
+    keep: Optional[Set[Any]] = _background_tasks,
+    name: Optional[str] = None,
+) -> "asyncio.Task[Any]":
+    """Run ``coro`` on a detached task that the caller does not await, tagged with what it works for.
+
+    ``keep`` is the set the task is kept on until it ends: ``_background_tasks`` (drained at
+    AgentOS shutdown) by default, the caller's own set, or None when the caller keeps it itself.
+    ``name`` names the task. Needs a running event loop, as ``asyncio.create_task`` does.
+    """
+    task = asyncio.get_running_loop().create_task(coro)
+    if name is not None:
+        task.set_name(name)
+    tag = BackgroundTask(session_id=session_id, run_id=run_id, user_id=user_id, task=task)
+    with _tags_lock:
+        _prune()
+        _task_tags[task] = tag
+
+    def _forget(done: "asyncio.Future[Any]") -> None:
+        # Runs on the task's own loop, as the owner of `keep` does
+        if keep is not None:
+            keep.discard(done)
+        with _tags_lock:
+            _task_tags.pop(done, None)
+
+    if keep is not None:
+        keep.add(task)
+    task.add_done_callback(_forget)
+    return task
+
+
+def tag_future(
+    future: "concurrent.futures.Future[Any]",
+    *,
+    session_id: Optional[str],
+    run_id: Optional[str],
+    user_id: Optional[str] = None,
+) -> "concurrent.futures.Future[Any]":
+    """Tag work submitted to an executor thread, which the caller does not wait for, until its
+    future is done."""
+    tag = BackgroundTask(session_id=session_id, run_id=run_id, user_id=user_id, task=future)
+    with _tags_lock:
+        _task_tags[future] = tag
+
+    def _forget(done: "concurrent.futures.Future[Any]") -> None:
+        with _tags_lock:
+            _task_tags.pop(done, None)
+
+    # Called at once when the future is already done
+    future.add_done_callback(_forget)
+    return future
+
+
+def _running(task: Optional[Union["asyncio.Future[Any]", "concurrent.futures.Future[Any]"]]) -> bool:
+    # A task whose event loop has closed was pruned with the snapshot (`_prune`)
+    return task is not None and not task.done()
+
+
+def pending_tasks(exclude: Iterable[Any] = ()) -> List[BackgroundTask]:
+    """The tags of the detached tasks still running, except those of the tasks (or futures) in
+    ``exclude``. Safe from any thread.
+
+    These lists are for callers outside the tagged work (e.g. a delete request). Work that runs
+    inside a tagged run, or that a tagged run awaits, must not wait for its own session to clear;
+    it may pass its own task(s) in ``exclude``.
+    """
+    excluded = set(exclude)
+    with _tags_lock:
+        _prune()
+        tags = list(_task_tags.values())
+    return [tag for tag in tags if _running(tag.task) and tag.task not in excluded]
+
+
+def pending_for_session(session_id: Optional[str], exclude: Iterable[Any] = ()) -> List[BackgroundTask]:
+    """The tags of the detached tasks still running for this session: work that may still write
+    it. ``exclude`` and the contract for callers are as in ``pending_tasks``. Safe from any
+    thread."""
+    if session_id is None:
+        return []
+    return [tag for tag in pending_tasks(exclude) if tag.session_id == session_id]
+
+
+def _spawn_background(
+    coro: Coroutine[Any, Any, None],
+    *,
+    session_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> None:
+    """A background run's detached task (``spawn`` on ``_background_tasks``)."""
+    spawn(coro, session_id=session_id, run_id=run_id, user_id=user_id)
 
 
 async def await_background_runs(timeout: Optional[float] = None) -> None:

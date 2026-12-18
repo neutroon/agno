@@ -940,7 +940,11 @@ async def afinalize_continue_stream(
         await anotify_continued_run_requester(component, run_id, session_id)
         return final
 
-    task = asyncio.ensure_future(_obligation())
+    from agno.run.background import spawn
+
+    # Tagged with the run's session (agno.run.background.pending_for_session): the obligation may
+    # still write it after the caller was cancelled.
+    task = spawn(_obligation(), session_id=session_id, run_id=run_id)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
