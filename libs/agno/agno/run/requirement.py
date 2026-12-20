@@ -122,6 +122,35 @@ class RunRequirement:
             self.tool_execution.confirmed = False
             self.tool_execution.confirmation_note = note
 
+    def apply_confirmation_to_tool_execution(self) -> None:
+        """Carry a requirement-level confirmation decision onto tool_execution.
+
+        Dispatch, the rejected tool's message and stored history read only
+        tool_execution (``confirmed`` and ``confirmation_note``). A client may
+        decide at either level (``confirmation`` on the requirement,
+        ``confirmed`` on tool_execution, or both) and send the rejection note
+        on the requirement alone. Values already set on tool_execution stay
+        authoritative: ``confirmed`` is filled only while it is unset, and the
+        note only when tool_execution is rejected, has no note of its own and
+        the requirement itself is not confirmed. A call that already ran (it
+        has a result) or is marked as needing no confirmation is left alone: a
+        requirement can share its tool_execution with such a call, whose record
+        must not be rewritten. A payload's tool_execution may omit
+        requires_confirmation, so an unset flag still takes the decision.
+        """
+        tool = self.tool_execution
+        if tool is None or tool.result is not None or tool.requires_confirmation is False:
+            return
+        if self.confirmation is not None and tool.confirmed is None:
+            tool.confirmed = self.confirmation
+        if (
+            self.confirmation_note is not None
+            and self.confirmation is not True
+            and tool.confirmed is False
+            and tool.confirmation_note is None
+        ):
+            tool.confirmation_note = self.confirmation_note
+
     def provide_user_input(self, values: Dict[str, Any]) -> None:
         """Provide user input values for a user-input requirement.
 
@@ -277,11 +306,8 @@ class RunRequirement:
         # tool_execution.confirmed - a bare {"confirmation": true} payload would
         # otherwise be dropped and audited as a rejection. An explicitly set nested
         # value stays authoritative.
+        requirement.apply_confirmation_to_tool_execution()
         if requirement.tool_execution is not None:
-            if requirement.confirmation is not None and requirement.tool_execution.confirmed is None:
-                requirement.tool_execution.confirmed = requirement.confirmation
-                if requirement.confirmation is False and requirement.confirmation_note is not None:
-                    requirement.tool_execution.confirmation_note = requirement.confirmation_note
             if requirement.external_execution_result is not None and requirement.tool_execution.result is None:
                 requirement.tool_execution.result = requirement.external_execution_result
 

@@ -3327,6 +3327,12 @@ def _apply_requirement_tools(run_response: RunOutput, requirements: List[Any]) -
     would execute or answer the call a second time.
     """
     run_response.requirements = requirements
+    # Dispatch and stored history read only tool_execution: a decision or a
+    # rejection note sent on the requirement alone must reach it.
+    for req in requirements:
+        apply_confirmation = getattr(req, "apply_confirmation_to_tool_execution", None)
+        if callable(apply_confirmation):
+            apply_confirmation()
     updated_tools = [req.tool_execution for req in requirements if req.tool_execution is not None]
     if updated_tools and run_response.tools:
         # Checked per tool, not per tool_call_id: ids can repeat across turns (some

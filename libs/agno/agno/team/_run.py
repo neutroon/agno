@@ -6252,6 +6252,12 @@ def _apply_requirements_payload(
     old_tools = run_response.tools
     decisions = _snapshot_requirement_decisions(old_requirements)
     run_response.requirements = _normalize_requirements_payload(requirements)
+    if not old_requirements:
+        # With nothing stored the payload is kept as-is, and its tool
+        # executions can be the run's own tool objects (a caller-supplied live
+        # run). The decision carried onto them below has to be undone on a
+        # refusal too, or a retry without a payload would resume with it.
+        decisions += _snapshot_requirement_decisions(run_response.requirements)
     try:
         _backfill_approval_to_requirements(run_response, old_requirements=old_requirements)
     except Exception:
@@ -6262,6 +6268,15 @@ def _apply_requirements_payload(
         # references alone leave those banked.
         _restore_requirement_decisions(decisions)
         raise
+    # Dispatch and stored history read only tool_execution: a decision or a
+    # rejection note sent on the requirement alone must reach it. This runs on
+    # the bound stored requirements and on a payload kept as-is (no stored
+    # requirements). Both are in the decision snapshot taken above, which the
+    # callers restore when a later gate refuses the continue.
+    for req in run_response.requirements or []:
+        apply_confirmation = getattr(req, "apply_confirmation_to_tool_execution", None)
+        if callable(apply_confirmation):
+            apply_confirmation()
     # Merge the bound tool executions into the run's tools, preserving
     # approval fields the FE omits. After binding these are the stored
     # requirements' own tool executions carrying the client's decisions.
