@@ -632,3 +632,77 @@ def test_from_dict_minimal_tool_execution_takes_the_decision():
     )
     assert confirmed.tool_execution is not None
     assert confirmed.tool_execution.confirmed is True
+
+
+# =============================================================================
+# Team: a refused continue with no stored requirements leaves the run's tools as they were
+# =============================================================================
+
+
+def _refusing_gate(*args: Any, **kwargs: Any) -> None:
+    raise RuntimeError("Approval is still pending. Resolve the approval before continuing this run.")
+
+
+async def _arefusing_gate(*args: Any, **kwargs: Any) -> None:
+    _refusing_gate()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", MODES)
+async def test_team_refused_payload_without_stored_requirements_is_undone(tmp_path, mode):
+    """A payload kept as-is (nothing stored) shares the run's tool objects; a refusal undoes its decision.
+
+    The payload wraps the run's own paused tool call and confirms it on the
+    requirement alone. The approval gate refuses (still pending). The decision
+    carried onto the shared tool call must be undone, or a retry with no
+    payload would resume with the call confirmed and run it.
+    """
+    from unittest.mock import patch
+
+    _EXECUTED.clear()
+    db_file = str(tmp_path / "refused.db")
+    team = Team(
+        name="Ops",
+        id="ops",
+        model=_model("m-team"),
+        members=[],
+        tools=[delete_file],
+        db=SqliteDb(db_file=db_file),
+        telemetry=False,
+    )
+    paused = team.run("Delete /tmp/x", session_id="s-refused")
+    assert paused.is_paused and paused.tools
+    gated = [t for t in paused.tools if t.tool_name == "delete_file"]
+    assert len(gated) == 1
+    shared_tool = gated[0]
+    paused.requirements = None
+
+    req = RunRequirement(tool_execution=shared_tool)
+    req.confirmation = True
+
+    fresh = Team(
+        name="Ops",
+        id="ops",
+        model=_ScriptedModel("m-team-2", [("content", "Okay.")]),
+        members=[],
+        tools=[delete_file],
+        db=SqliteDb(db_file=db_file),
+        telemetry=False,
+    )
+    with (
+        patch("agno.run.approval.check_and_apply_approval_resolution", _refusing_gate),
+        patch("agno.run.approval.acheck_and_apply_approval_resolution", _arefusing_gate),
+    ):
+        with pytest.raises(ValueError, match="still pending"):
+            await _continue(fresh, mode, run_response=paused, session_id="s-refused", requirements=[req])
+
+        assert shared_tool.confirmed is None
+        assert shared_tool.confirmation_note is None
+        assert _EXECUTED == []
+
+        # A retry with no payload must not run the call whose approval is still pending.
+        try:
+            await _continue(fresh, mode, run_response=paused, session_id="s-refused")
+        except Exception:
+            pass
+    assert _EXECUTED == []
