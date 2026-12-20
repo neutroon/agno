@@ -6262,6 +6262,14 @@ def _apply_requirements_payload(
         # references alone leave those banked.
         _restore_requirement_decisions(decisions)
         raise
+    # Dispatch and stored history read only tool_execution: a decision or a
+    # rejection note sent on the requirement alone must reach it. This runs on
+    # the bound stored requirements and on a payload kept as-is (no stored
+    # requirements), and is covered by the decision snapshot above.
+    for req in run_response.requirements or []:
+        apply_confirmation = getattr(req, "apply_confirmation_to_tool_execution", None)
+        if callable(apply_confirmation):
+            apply_confirmation()
     # Merge the bound tool executions into the run's tools, preserving
     # approval fields the FE omits. After binding these are the stored
     # requirements' own tool executions carrying the client's decisions.
