@@ -111,6 +111,16 @@ def _log_messages(messages: List[Message]) -> None:
         m.log(metrics=False)
 
 
+def _has_model_payload(media: Any) -> bool:
+    """Whether a tool's medium carries something a model can read: bytes, a URL or a file path. A medium
+    offloaded to media storage keeps only its media_reference until a run reads it back."""
+    return (
+        getattr(media, "content", None) is not None
+        or bool(getattr(media, "url", None))
+        or bool(getattr(media, "filepath", None))
+    )
+
+
 def _handle_agent_exception(a_exc: AgentRunException, additional_input: Optional[List[Message]] = None) -> None:
     """Handle AgentRunException and collect additional messages."""
     if additional_input is None:
@@ -3445,6 +3455,15 @@ class Model(ABC):
             if result_message.files:
                 all_files.extend(result_message.files)
                 result_message.files = None
+
+        # A medium a tool already offloaded to media storage (its bytes and URL dropped, only its
+        # media_reference kept) has nothing a model can read here. It still reaches the run's output;
+        # attaching it would only add a "generated the attached media" turn with nothing attached,
+        # whose stored reference is then read back and sent on every later run's history.
+        all_images = [m for m in all_images if _has_model_payload(m)]
+        all_videos = [m for m in all_videos if _has_model_payload(m)]
+        all_audio = [m for m in all_audio if _has_model_payload(m)]
+        all_files = [m for m in all_files if _has_model_payload(m)]
 
         # Only add media message if we should send media to model
         if send_media_to_model and (all_images or all_videos or all_audio or all_files):
