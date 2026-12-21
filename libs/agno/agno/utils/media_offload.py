@@ -37,6 +37,17 @@ _EXPIRING_URL_PARAMS = frozenset(
 _MAX_SESSION_KEY_CHARS = 120
 
 
+def has_model_payload(media: Any) -> bool:
+    """Whether a medium carries something a model can read: bytes, a URL or a file path. A tool's
+    medium already offloaded to media storage keeps only its media_reference: it reaches the run's
+    output, but is not handed to a model (a follow-up turn) or to the next team member."""
+    return (
+        getattr(media, "content", None) is not None
+        or bool(getattr(media, "url", None))
+        or bool(getattr(media, "filepath", None))
+    )
+
+
 def _is_expiring_url(url: Optional[str]) -> bool:
     """True if the URL carries a signature/expiry that goes stale (a presigned URL)."""
     if not url:
