@@ -57,6 +57,7 @@ from agno.tools.function import (
     UserInputField,
 )
 from agno.utils.log import log_debug, log_error, log_info, log_warning
+from agno.utils.media_offload import has_model_payload
 from agno.utils.timer import Timer
 from agno.utils.tools import get_function_call_for_tool_call, get_function_call_for_tool_execution
 
@@ -109,16 +110,6 @@ def _log_messages(messages: List[Message]) -> None:
     for m in messages:
         # Don't log metrics for input messages
         m.log(metrics=False)
-
-
-def _has_model_payload(media: Any) -> bool:
-    """Whether a tool's medium carries something a model can read: bytes, a URL or a file path. A medium
-    offloaded to media storage keeps only its media_reference until a run reads it back."""
-    return (
-        getattr(media, "content", None) is not None
-        or bool(getattr(media, "url", None))
-        or bool(getattr(media, "filepath", None))
-    )
 
 
 def _handle_agent_exception(a_exc: AgentRunException, additional_input: Optional[List[Message]] = None) -> None:
@@ -3460,10 +3451,10 @@ class Model(ABC):
         # media_reference kept) has nothing a model can read here. It still reaches the run's output;
         # attaching it would only add a "generated the attached media" turn with nothing attached,
         # whose stored reference is then read back and sent on every later run's history.
-        all_images = [m for m in all_images if _has_model_payload(m)]
-        all_videos = [m for m in all_videos if _has_model_payload(m)]
-        all_audio = [m for m in all_audio if _has_model_payload(m)]
-        all_files = [m for m in all_files if _has_model_payload(m)]
+        all_images = [m for m in all_images if has_model_payload(m)]
+        all_videos = [m for m in all_videos if has_model_payload(m)]
+        all_audio = [m for m in all_audio if has_model_payload(m)]
+        all_files = [m for m in all_files if has_model_payload(m)]
 
         # Only add media message if we should send media to model
         if send_media_to_model and (all_images or all_videos or all_audio or all_files):

@@ -6,6 +6,7 @@ from agno.remote.base import BaseRemote
 from agno.run.agent import RunOutput
 from agno.run.team import TeamRunOutput
 from agno.utils.log import log_debug
+from agno.utils.media_offload import has_model_payload
 from agno.utils.string import url_safe_string
 
 if TYPE_CHECKING:
@@ -143,14 +144,15 @@ def get_team_run_context_images(
 ) -> List[Image]:
     if not team_run_context:
         return []
-    images = []
+    images: List[Image] = []
     if "member_responses" in team_run_context:
         member_responses = team_run_context["member_responses"]
         if max_interactions is not None and len(member_responses) > max_interactions:
             member_responses = member_responses[-max_interactions:]
         for interaction in member_responses:
             if interaction["run_response"].images:
-                images.extend(interaction["run_response"].images)
+                # A medium the member's tool already offloaded has nothing to hand on; its reply names it.
+                images.extend(m for m in interaction["run_response"].images if has_model_payload(m))
     return images
 
 
@@ -160,14 +162,15 @@ def get_team_run_context_videos(
 ) -> List[Video]:
     if not team_run_context:
         return []
-    videos = []
+    videos: List[Video] = []
     if "member_responses" in team_run_context:
         member_responses = team_run_context["member_responses"]
         if max_interactions is not None and len(member_responses) > max_interactions:
             member_responses = member_responses[-max_interactions:]
         for interaction in member_responses:
             if interaction["run_response"].videos:
-                videos.extend(interaction["run_response"].videos)
+                # A medium the member's tool already offloaded has nothing to hand on; its reply names it.
+                videos.extend(m for m in interaction["run_response"].videos if has_model_payload(m))
     return videos
 
 
@@ -177,14 +180,15 @@ def get_team_run_context_audio(
 ) -> List[Audio]:
     if not team_run_context:
         return []
-    audio = []
+    audio: List[Audio] = []
     if "member_responses" in team_run_context:
         member_responses = team_run_context["member_responses"]
         if max_interactions is not None and len(member_responses) > max_interactions:
             member_responses = member_responses[-max_interactions:]
         for interaction in member_responses:
             if interaction["run_response"].audio:
-                audio.extend(interaction["run_response"].audio)
+                # A medium the member's tool already offloaded has nothing to hand on; its reply names it.
+                audio.extend(m for m in interaction["run_response"].audio if has_model_payload(m))
     return audio
 
 
@@ -194,12 +198,13 @@ def get_team_run_context_files(
 ) -> List[File]:
     if not team_run_context:
         return []
-    files = []
+    files: List[File] = []
     if "member_responses" in team_run_context:
         member_responses = team_run_context["member_responses"]
         if max_interactions is not None and len(member_responses) > max_interactions:
             member_responses = member_responses[-max_interactions:]
         for interaction in member_responses:
             if interaction["run_response"].files:
-                files.extend(interaction["run_response"].files)
+                # A medium the member's tool already offloaded has nothing to hand on; its reply names it.
+                files.extend(m for m in interaction["run_response"].files if has_model_payload(m))
     return files
