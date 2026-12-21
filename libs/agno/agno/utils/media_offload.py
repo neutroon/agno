@@ -38,13 +38,17 @@ _MAX_SESSION_KEY_CHARS = 120
 
 
 def has_model_payload(media: Any) -> bool:
-    """Whether a medium carries something a model can read: bytes, a URL or a file path. A tool's
-    medium already offloaded to media storage keeps only its media_reference: it reaches the run's
-    output, but is not handed to a model (a follow-up turn) or to the next team member."""
+    """Whether a medium can be handed to a model. Only a medium a tool already offloaded to media
+    storage (its media_reference kept, with no bytes, URL, file path or provider upload) cannot:
+    it reaches the run's output, but is not handed to a model (a follow-up turn) or to the next
+    team member."""
+    if getattr(media, "media_reference", None) is None:
+        return True
     return (
         getattr(media, "content", None) is not None
         or bool(getattr(media, "url", None))
         or bool(getattr(media, "filepath", None))
+        or getattr(media, "external", None) is not None
     )
 
 

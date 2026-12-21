@@ -44,3 +44,16 @@ def test_only_offloaded_media_shares_nothing():
         ]
     }
     assert get_team_run_context_files(context) == []
+
+
+def test_media_without_a_reference_is_always_handed_on():
+    """A provider upload (`external`) or a provider id, with no reference, is not an offloaded file."""
+    from agno.utils.media_offload import has_model_payload
+
+    provider_file = File(id="g1", external=object())
+    assert has_model_payload(provider_file)
+    assert has_model_payload(File(id="only-id"))
+    offloaded = _offloaded_file()
+    assert not has_model_payload(offloaded)
+    offloaded.external = object()
+    assert has_model_payload(offloaded)
