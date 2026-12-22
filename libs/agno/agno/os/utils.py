@@ -14,7 +14,6 @@ from starlette.middleware.cors import CORSMiddleware
 from agno.agent import Agent, AgentFactory, RemoteAgent
 from agno.agent.protocol import AgentProtocol
 from agno.db.base import AsyncBaseDb, BaseDb
-from agno.db.schemas.scheduler import FINISHED_WORK_REPORT_METADATA_KEY
 from agno.exceptions import AgnoError, ComponentRehydrationError, RunNotContinuableError
 from agno.factory import (
     FactoryContextRequired,
@@ -1218,81 +1217,23 @@ def get_run_input(run_dict: Dict[str, Any], is_workflow_run: bool = False) -> st
     return ""
 
 
-_CHAT_ROLES = ("user", "assistant", "system", "developer", "tool")
-_MEDIA_FIELDS = ("images", "audio", "videos", "files")
-# The providers' content parts, each with the keys that hold its payload.
-_PART_PAYLOADS = {
-    "text": ("text",),
-    "input_text": ("text",),
-    "image": ("source", "image", "url", "data"),
-    "image_url": ("image_url",),
-    "input_image": ("image_url", "file_id"),
-    "audio": ("source", "audio", "url", "data"),
-    "input_audio": ("input_audio",),
-    "video": ("source", "video", "url", "data"),
-    "video_url": ("video_url",),
-    "file": ("file", "file_id"),
-    "input_file": ("file_id", "file_data", "file_url"),
-    "document": ("source",),
-}
-
-
-def _is_message(item: Any) -> bool:
-    """A serialized chat message (one with only media has no `content` key), not a record of the
-    caller's own that has a `role` field."""
-    if not isinstance(item, dict) or item.get("role") not in _CHAT_ROLES:
-        return False
-    # Message's own field, which stays when its media was not stored
-    if isinstance(item.get("content"), (str, list)) or "stop_after_tool_call" in item:
-        return True
-    media = [medium for field in _MEDIA_FIELDS if isinstance(item.get(field), list) for medium in item[field]]
-    return bool(media) and all(isinstance(medium, dict) for medium in media)
-
-
-def _is_content_part(item: Any) -> bool:
-    """A provider's content part (`{"type": "image_url", "image_url": ...}`) or a string, not a record
-    of the caller's own that has a `type` field."""
-    if isinstance(item, str):
-        return True
-    if not isinstance(item, dict) or not isinstance(item.get("type"), str):
-        return False
-    return any(key in item for key in _PART_PAYLOADS.get(item["type"], ()))
-
-
-def _message_text(content: Any) -> str:
-    """The text of a message's content: a string, or a list of strings and text parts."""
+def _written_text(content: Any) -> str:
+    """The text a person wrote in a run's input: a string, a message (or the first user message of
+    a list of them), or the text parts of a list. "" for a structured input and for media alone."""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts = [part.get("text") if isinstance(part, dict) else part for part in content]
-        return " ".join(part for part in parts if isinstance(part, str) and part)
-    return ""
-
-
-def _run_input_text(run_input: Any) -> str:
-    """What the person sent, from a run's stored input (the serialized RunInput, or a bare string).
-
-    A message gives its text and a list gives its first user message's. A structured input has no
-    text of its own, so it is shown as compact JSON.
-    """
-    content = run_input.get("input_content") if isinstance(run_input, dict) else run_input
-    if not content:
+    if isinstance(content, dict) and "role" in content:
+        return _written_text(content.get("content"))
+    if not isinstance(content, list) or not content:
         return ""
-    if isinstance(content, list):
-        if _is_message(content[0]):  # as a run reads a list: messages when it starts with one
-            users = [item for item in content if _is_message(item) and item["role"] == "user"]
-            return next((text for m in users if (text := _message_text(m.get("content")))), "")
-        if all(_is_content_part(item) for item in content):
-            return _message_text(content)
-    elif _is_message(content):
-        return _message_text(content.get("content"))
-    if isinstance(content, (dict, list)):
-        try:
-            # a cut emoji (a lone surrogate) cannot be sent as UTF-8
-            return json.dumps(content, ensure_ascii=False, default=str).encode("utf-8", "replace").decode("utf-8")
-        except (TypeError, ValueError):  # a key JSON does not take, in a store that keeps live objects
-            pass
-    return str(content)
+    if isinstance(content[0], dict) and "role" in content[0]:
+        users = [item for item in content if isinstance(item, dict) and item.get("role") == "user"]
+        return next((text for item in users if (text := _written_text(item.get("content")))), "")
+    parts = [
+        part.get("text") if isinstance(part, dict) and part.get("type") in ("text", "input_text") else part
+        for part in content
+    ]
+    return " ".join(part for part in parts if isinstance(part, str) and part)
 
 
 def get_session_name(session: Dict[str, Any]) -> str:
@@ -1328,28 +1269,31 @@ def get_session_name(session: Dict[str, Any]) -> str:
     else:
         runs_to_check = runs
 
-    # Find what the person first sent. The run's own input comes before its messages: a running run
-    # has none yet, and a stored user message also holds the context added for the model.
+    # Name it after what the person first wrote. The run's own input comes before its messages: a
+    # running run has none yet, and a stored user message also holds the context added for the model.
     for r in runs_to_check:
         if r is None:
             continue
         run_dict = r if isinstance(r, dict) else r.to_dict()
-        if (run_dict.get("metadata") or {}).get(FINISHED_WORK_REPORT_METADATA_KEY):
-            continue  # AgentOS wrote this input, not the person
 
         run_input = run_dict.get("input")
-        if run_input:
-            name = _run_input_text(run_input)
-            if name:
-                return name
-            # Nothing was written (an image alone): its message would show only the added context
-            continue
+        content = run_input.get("input_content") if isinstance(run_input, dict) else run_input
+        name = _written_text(content)
+        if name:
+            from agno.os.manager.finished_work import _is_report
 
+            if _is_report({"run_data": run_dict}):
+                continue  # AgentOS wrote this input, not the person
+            return name
+        if isinstance(content, str):
+            continue  # nothing was written: the message would show only the added context
+
+        # A structured input, or none
         for message in run_dict.get("messages") or []:
-            if message.get("role") == "user":
-                name = _message_text(message.get("content"))
-                if name:
-                    return name
+            if message.get("role") == "user" and message.get("content"):
+                return message["content"]
+        if content is not None:
+            return stringify_input_content(content)
 
     return ""
 
