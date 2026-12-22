@@ -1218,25 +1218,27 @@ def get_run_input(run_dict: Dict[str, Any], is_workflow_run: bool = False) -> st
 
 
 _CHAT_ROLES = ("user", "assistant", "system", "developer", "tool")
-_MESSAGE_CONTENT_FIELDS = ("content", "images", "audio", "videos", "files")
-_CONTENT_PART_TYPES = (
-    *("text", "input_text", "image", "image_url", "input_image", "audio", "input_audio"),
-    *("video", "video_url", "file", "input_file", "document"),
+_MEDIA_FIELDS = ("images", "audio", "videos", "files")
+_PART_PAYLOADS = (
+    *("text", "source", "image", "image_url", "audio", "input_audio", "video", "video_url"),
+    *("file", "file_id", "file_url", "file_data"),
 )
 
 
 def _is_message(item: Any) -> bool:
     """A serialized chat message (one with only media has no `content` key), not a record of the
     caller's own that has a `role` field."""
-    return (
-        isinstance(item, dict)
-        and item.get("role") in _CHAT_ROLES
-        and any(field in item for field in _MESSAGE_CONTENT_FIELDS)
-    )
+    if not isinstance(item, dict) or item.get("role") not in _CHAT_ROLES:
+        return False
+    return isinstance(item.get("content"), (str, list)) or any(isinstance(item.get(f), list) for f in _MEDIA_FIELDS)
 
 
 def _is_content_part(item: Any) -> bool:
-    return isinstance(item, str) or (isinstance(item, dict) and item.get("type") in _CONTENT_PART_TYPES)
+    """A provider's content part (`{"type": "image_url", "image_url": ...}`) or a string, not a record
+    of the caller's own that has a `type` field."""
+    if isinstance(item, str):
+        return True
+    return isinstance(item, dict) and isinstance(item.get("type"), str) and any(p in item for p in _PART_PAYLOADS)
 
 
 def _message_text(content: Any) -> str:

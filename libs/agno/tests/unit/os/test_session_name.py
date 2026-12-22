@@ -131,11 +131,18 @@ def test_an_empty_stored_input_counts_as_none(kind):
 
 
 @pytest.mark.parametrize("kind", ["agent", "team"])
-def test_records_with_a_role_of_their_own_are_not_messages(kind):
-    records = [{"name": "Sara", "role": "manager"}, {"name": "Ali", "role": "cashier"}]
-    users = [{"name": "Sara", "role": "user"}]
-    assert _names(kind, users, finished=True) == {'[{"name": "Sara", "role": "user"}]'}
-    expected = '[{"name": "Sara", "role": "manager"}, {"name": "Ali", "role": "cashier"}]'
-    assert _names(kind, records, finished=True) == {expected}
-    record = {"role": "manager", "content": "x"}
-    assert _names(kind, record, finished=True) == {'{"role": "manager", "content": "x"}'}
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"name": "Sara", "role": "manager"},
+        {"name": "Sara", "role": "user"},
+        {"role": "manager", "content": "x"},
+        {"role": "user", "content": {"topic": "x"}},
+        {"type": "document", "title": "Q3 report"},
+        {"type": "file", "name": "x.csv"},
+    ],
+    ids=str,
+)
+def test_a_callers_own_records_are_not_messages_or_content_parts(kind, record):
+    assert _names(kind, record, finished=True) == {json.dumps(record)}
+    assert _names(kind, [record, record], finished=True) == {json.dumps([record, record])}
