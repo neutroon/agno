@@ -1,7 +1,10 @@
 """The derived name of an unnamed session is what the person sent, on every session schema."""
 
+import json
+
 import pytest
 
+from agno.media import Image
 from agno.models.message import Message
 from agno.os.schema import AgentSessionDetailSchema, SessionSchema, TeamSessionDetailSchema
 from agno.os.utils import get_session_name
@@ -105,13 +108,33 @@ def test_an_input_stored_without_its_container():
 
 
 @pytest.mark.parametrize("kind", ["agent", "team"])
-def test_an_input_with_no_text_never_shows_the_added_context(kind):
-    assert _names(kind, "", finished=True) == {""}
+@pytest.mark.parametrize(
+    "input_content",
+    [
+        "",
+        Message(role="user", images=[Image(content=b"png")]),
+        [Message(role="user", images=[Image(content=b"png")])],
+        [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+    ],
+    ids=["empty", "message", "messages", "part"],
+)
+def test_an_input_with_no_text_never_shows_the_added_context_or_the_media(kind, input_content):
+    assert _names(kind, input_content, finished=True) == {""}
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_an_empty_stored_input_counts_as_none(kind):
+    session = BUILDERS[kind][0](None, finished=True)
+    session.runs[-1].input = (RunInput if kind == "agent" else TeamRunInput)(input_content=None)
+    data = json.loads(json.dumps({**session.to_dict(), "session_type": kind}))
+    assert SessionSchema.from_dict(data).session_name == SENT
 
 
 @pytest.mark.parametrize("kind", ["agent", "team"])
 def test_records_with_a_role_of_their_own_are_not_messages(kind):
     records = [{"name": "Sara", "role": "manager"}, {"name": "Ali", "role": "cashier"}]
+    users = [{"name": "Sara", "role": "user"}]
+    assert _names(kind, users, finished=True) == {'[{"name": "Sara", "role": "user"}]'}
     expected = '[{"name": "Sara", "role": "manager"}, {"name": "Ali", "role": "cashier"}]'
     assert _names(kind, records, finished=True) == {expected}
     record = {"role": "manager", "content": "x"}

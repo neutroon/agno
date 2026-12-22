@@ -1218,6 +1218,25 @@ def get_run_input(run_dict: Dict[str, Any], is_workflow_run: bool = False) -> st
 
 
 _CHAT_ROLES = ("user", "assistant", "system", "developer", "tool")
+_MESSAGE_CONTENT_FIELDS = ("content", "images", "audio", "videos", "files")
+_CONTENT_PART_TYPES = (
+    *("text", "input_text", "image", "image_url", "input_image", "audio", "input_audio"),
+    *("video", "video_url", "file", "input_file", "document"),
+)
+
+
+def _is_message(item: Any) -> bool:
+    """A serialized chat message (one with only media has no `content` key), not a record of the
+    caller's own that has a `role` field."""
+    return (
+        isinstance(item, dict)
+        and item.get("role") in _CHAT_ROLES
+        and any(field in item for field in _MESSAGE_CONTENT_FIELDS)
+    )
+
+
+def _is_content_part(item: Any) -> bool:
+    return isinstance(item, str) or (isinstance(item, dict) and item.get("type") in _CONTENT_PART_TYPES)
 
 
 def _message_text(content: Any) -> str:
@@ -1240,13 +1259,16 @@ def _run_input_text(run_input: Any) -> str:
     if not content:
         return ""
     if isinstance(content, list):
-        messages = [item for item in content if isinstance(item, dict) and item.get("role") in _CHAT_ROLES]
-        if not messages:
-            return _message_text(content) or json.dumps(content, ensure_ascii=False, default=str)
-        return next((text for m in messages if m["role"] == "user" and (text := _message_text(m.get("content")))), "")
-    if isinstance(content, dict):
-        if content.get("role") in _CHAT_ROLES and "content" in content:
-            return _message_text(content["content"])
+        messages = [item for item in content if _is_message(item)]
+        if messages:
+            return next(
+                (text for m in messages if m["role"] == "user" and (text := _message_text(m.get("content")))), ""
+            )
+        if all(_is_content_part(item) for item in content):
+            return _message_text(content)
+    elif _is_message(content):
+        return _message_text(content.get("content"))
+    if isinstance(content, (dict, list)):
         return json.dumps(content, ensure_ascii=False, default=str)
     return str(content)
 
@@ -1292,7 +1314,7 @@ def get_session_name(session: Dict[str, Any]) -> str:
         run_dict = r if isinstance(r, dict) else r.to_dict()
 
         run_input = run_dict.get("input")
-        if run_input is not None:
+        if run_input:
             name = _run_input_text(run_input)
             if name:
                 return name
