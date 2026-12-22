@@ -1217,6 +1217,9 @@ def get_run_input(run_dict: Dict[str, Any], is_workflow_run: bool = False) -> st
     return ""
 
 
+_CHAT_ROLES = ("user", "assistant", "system", "developer", "tool")
+
+
 def _message_text(content: Any) -> str:
     """The text of a message's content: a string, or a list of strings and text parts."""
     if isinstance(content, str):
@@ -1237,12 +1240,12 @@ def _run_input_text(run_input: Any) -> str:
     if not content:
         return ""
     if isinstance(content, list):
-        messages = [item for item in content if isinstance(item, dict) and "role" in item]
+        messages = [item for item in content if isinstance(item, dict) and item.get("role") in _CHAT_ROLES]
         if not messages:
             return _message_text(content) or json.dumps(content, ensure_ascii=False, default=str)
         return next((text for m in messages if m["role"] == "user" and (text := _message_text(m.get("content")))), "")
     if isinstance(content, dict):
-        if "role" in content and "content" in content:
+        if content.get("role") in _CHAT_ROLES and "content" in content:
             return _message_text(content["content"])
         return json.dumps(content, ensure_ascii=False, default=str)
     return str(content)
@@ -1288,9 +1291,13 @@ def get_session_name(session: Dict[str, Any]) -> str:
             continue
         run_dict = r if isinstance(r, dict) else r.to_dict()
 
-        name = _run_input_text(run_dict.get("input"))
-        if name:
-            return name
+        run_input = run_dict.get("input")
+        if run_input is not None:
+            name = _run_input_text(run_input)
+            if name:
+                return name
+            # Nothing was written (an image alone): its message would show only the added context
+            continue
 
         for message in run_dict.get("messages") or []:
             if message.get("role") == "user":
