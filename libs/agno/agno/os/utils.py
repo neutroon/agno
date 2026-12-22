@@ -1290,10 +1290,12 @@ def get_session_name(session: Dict[str, Any]) -> str:
 
         # A structured input, or none
         for message in run_dict.get("messages") or []:
-            if message.get("role") == "user" and message.get("content"):
+            if message.get("role") == "user" and message.get("content") and isinstance(message["content"], str):
                 return message["content"]
         if content is not None:
-            return stringify_input_content(content)
+            shown = stringify_input_content(content)
+            if isinstance(shown, str):  # it hands a message's list of parts back as it is
+                return shown
 
     return ""
 

@@ -116,3 +116,11 @@ def test_a_report_agentos_wrote_is_never_the_name(metadata):
     nothing = {"team_id": "t", "input": {"input_content": ""}}
     report = {"team_id": "t", "input": {"input_content": f"{FINISHED_WORK_LABEL} ..."}, "metadata": metadata}
     assert _named(nothing, report, {"team_id": "t", "input": {"input_content": TEXT}}) == TEXT
+
+
+@pytest.mark.parametrize("content", [[{"type": "image_url", "image_url": {"url": "u"}}], {"a": 1}, None])
+def test_a_message_without_text_does_not_break_the_list(content):
+    message = {"role": "user", "content": content}
+    for run in ({"input": {"input_content": [message]}}, {"messages": [message]}):
+        session = {"session_id": "s", "session_type": "team", "runs": [{"team_id": "t", **run}]}
+        assert SessionSchema.from_dict(session).session_name == ""
