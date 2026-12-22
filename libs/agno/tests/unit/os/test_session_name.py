@@ -102,3 +102,17 @@ def test_no_runs_and_a_run_with_nothing_to_show():
 
 def test_an_input_stored_without_its_container():
     assert get_session_name({"session_type": "agent", "runs": [{"agent_id": "a", "input": TEXT}]}) == TEXT
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_an_input_with_no_text_never_shows_the_added_context(kind):
+    assert _names(kind, "", finished=True) == {""}
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_records_with_a_role_of_their_own_are_not_messages(kind):
+    records = [{"name": "Sara", "role": "manager"}, {"name": "Ali", "role": "cashier"}]
+    expected = '[{"name": "Sara", "role": "manager"}, {"name": "Ali", "role": "cashier"}]'
+    assert _names(kind, records, finished=True) == {expected}
+    record = {"role": "manager", "content": "x"}
+    assert _names(kind, record, finished=True) == {'{"role": "manager", "content": "x"}'}
