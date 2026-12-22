@@ -124,3 +124,8 @@ def test_a_message_without_text_does_not_break_the_list(content):
     for run in ({"input": {"input_content": [message]}}, {"messages": [message]}):
         session = {"session_id": "s", "session_type": "team", "runs": [{"team_id": "t", **run}]}
         assert SessionSchema.from_dict(session).session_name == ""
+
+
+def test_a_stored_message_of_parts_gives_its_text():
+    message = {"role": "user", "content": [{"type": "text", "text": TEXT}, {"type": "image_url", "image_url": {}}]}
+    assert _named({"team_id": "t", "messages": [message]}) == TEXT
