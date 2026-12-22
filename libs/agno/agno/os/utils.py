@@ -14,6 +14,7 @@ from starlette.middleware.cors import CORSMiddleware
 from agno.agent import Agent, AgentFactory, RemoteAgent
 from agno.agent.protocol import AgentProtocol
 from agno.db.base import AsyncBaseDb, BaseDb
+from agno.db.schemas.scheduler import FINISHED_WORK_REPORT_METADATA_KEY
 from agno.exceptions import AgnoError, ComponentRehydrationError, RunNotContinuableError
 from agno.factory import (
     FactoryContextRequired,
@@ -1241,7 +1242,8 @@ def _is_message(item: Any) -> bool:
     caller's own that has a `role` field."""
     if not isinstance(item, dict) or item.get("role") not in _CHAT_ROLES:
         return False
-    if isinstance(item.get("content"), (str, list)):
+    # Message's own field, which stays when its media was not stored
+    if isinstance(item.get("content"), (str, list)) or "stop_after_tool_call" in item:
         return True
     media = [medium for field in _MEDIA_FIELDS if isinstance(item.get(field), list) for medium in item[field]]
     return bool(media) and all(isinstance(medium, dict) for medium in media)
@@ -1277,18 +1279,17 @@ def _run_input_text(run_input: Any) -> str:
     if not content:
         return ""
     if isinstance(content, list):
-        messages = [item for item in content if _is_message(item)]
-        if messages:
-            return next(
-                (text for m in messages if m["role"] == "user" and (text := _message_text(m.get("content")))), ""
-            )
+        if _is_message(content[0]):  # as a run reads a list: messages when it starts with one
+            users = [item for item in content if _is_message(item) and item["role"] == "user"]
+            return next((text for m in users if (text := _message_text(m.get("content")))), "")
         if all(_is_content_part(item) for item in content):
             return _message_text(content)
     elif _is_message(content):
         return _message_text(content.get("content"))
     if isinstance(content, (dict, list)):
         try:
-            return json.dumps(content, ensure_ascii=False, default=str)
+            # a cut emoji (a lone surrogate) cannot be sent as UTF-8
+            return json.dumps(content, ensure_ascii=False, default=str).encode("utf-8", "replace").decode("utf-8")
         except (TypeError, ValueError):  # a key JSON does not take, in a store that keeps live objects
             pass
     return str(content)
@@ -1333,6 +1334,8 @@ def get_session_name(session: Dict[str, Any]) -> str:
         if r is None:
             continue
         run_dict = r if isinstance(r, dict) else r.to_dict()
+        if (run_dict.get("metadata") or {}).get(FINISHED_WORK_REPORT_METADATA_KEY):
+            continue  # AgentOS wrote this input, not the person
 
         run_input = run_dict.get("input")
         if run_input:
