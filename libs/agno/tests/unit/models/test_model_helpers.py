@@ -499,3 +499,39 @@ class TestHandleFunctionCallMedia:
         # the original tool message (it's still dropped to avoid erroring some LLMs).
         assert messages == []
         assert tool_message.audio is None
+
+    def test_offloaded_media_is_not_attached_to_a_followup_message(self, model):
+        """A file a tool already offloaded to media storage (only its media_reference kept) has nothing
+        a model can read: it adds no follow-up turn, which history would read back on later runs."""
+        from agno.media import File, MediaReference
+
+        messages: list = []
+        tool_message = Message(role="tool", content='{"name": "orders.csv"}')
+        reference = MediaReference(
+            media_id="f1", storage_key="team-files/1/s-f1-abc", storage_backend="s3", mime_type="text/csv"
+        )
+        offloaded = File(id="f1", filename="orders.csv", mime_type="text/csv", content=b"a,b")
+        offloaded.media_reference = reference
+        offloaded.content = None
+        tool_message.files = [offloaded]
+
+        model._handle_function_call_media(messages, [tool_message])
+
+        assert messages == []
+        assert tool_message.files is None
+
+    def test_offloaded_media_is_left_out_beside_media_a_model_can_read(self, model):
+        from agno.media import File, MediaReference
+
+        messages: list = []
+        tool_message = Message(role="tool", content="two files")
+        offloaded = File(id="f1", filename="orders.csv", mime_type="text/csv", content=b"a,b")
+        offloaded.media_reference = MediaReference(media_id="f1", storage_key="k", storage_backend="s3")
+        offloaded.content = None
+        readable = File(id="f2", filename="notes.txt", mime_type="text/plain", content=b"hello")
+        tool_message.files = [offloaded, readable]
+
+        model._handle_function_call_media(messages, [tool_message])
+
+        assert len(messages) == 1
+        assert [f.id for f in messages[0].files] == ["f2"]
