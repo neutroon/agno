@@ -140,9 +140,17 @@ def test_an_empty_stored_input_counts_as_none(kind):
         {"role": "user", "content": {"topic": "x"}},
         {"type": "document", "title": "Q3 report"},
         {"type": "file", "name": "x.csv"},
+        {"type": "article", "source": "web", "title": "Q3"},
+        {"type": "review", "text": "good", "stars": 5},
+        {"role": "user", "files": ["a.csv"], "name": "Sara"},
     ],
     ids=str,
 )
 def test_a_callers_own_records_are_not_messages_or_content_parts(kind, record):
     assert _names(kind, record, finished=True) == {json.dumps(record)}
     assert _names(kind, [record, record], finished=True) == {json.dumps([record, record])}
+
+
+def test_an_input_json_cannot_hold_does_not_break_the_list():
+    stored = {"agent_id": "a", "input": {"input_content": [{(2026, 1): 5}]}}
+    assert get_session_name({"session_type": "agent", "runs": [stored]}) == "[{(2026, 1): 5}]"

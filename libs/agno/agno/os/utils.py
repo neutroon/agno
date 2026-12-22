@@ -1219,10 +1219,21 @@ def get_run_input(run_dict: Dict[str, Any], is_workflow_run: bool = False) -> st
 
 _CHAT_ROLES = ("user", "assistant", "system", "developer", "tool")
 _MEDIA_FIELDS = ("images", "audio", "videos", "files")
-_PART_PAYLOADS = (
-    *("text", "source", "image", "image_url", "audio", "input_audio", "video", "video_url"),
-    *("file", "file_id", "file_url", "file_data"),
-)
+# The providers' content parts, each with the keys that hold its payload.
+_PART_PAYLOADS = {
+    "text": ("text",),
+    "input_text": ("text",),
+    "image": ("source", "image", "url", "data"),
+    "image_url": ("image_url",),
+    "input_image": ("image_url", "file_id"),
+    "audio": ("source", "audio", "url", "data"),
+    "input_audio": ("input_audio",),
+    "video": ("source", "video", "url", "data"),
+    "video_url": ("video_url",),
+    "file": ("file", "file_id"),
+    "input_file": ("file_id", "file_data", "file_url"),
+    "document": ("source",),
+}
 
 
 def _is_message(item: Any) -> bool:
@@ -1230,7 +1241,10 @@ def _is_message(item: Any) -> bool:
     caller's own that has a `role` field."""
     if not isinstance(item, dict) or item.get("role") not in _CHAT_ROLES:
         return False
-    return isinstance(item.get("content"), (str, list)) or any(isinstance(item.get(f), list) for f in _MEDIA_FIELDS)
+    if isinstance(item.get("content"), (str, list)):
+        return True
+    media = [medium for field in _MEDIA_FIELDS if isinstance(item.get(field), list) for medium in item[field]]
+    return bool(media) and all(isinstance(medium, dict) for medium in media)
 
 
 def _is_content_part(item: Any) -> bool:
@@ -1238,7 +1252,9 @@ def _is_content_part(item: Any) -> bool:
     of the caller's own that has a `type` field."""
     if isinstance(item, str):
         return True
-    return isinstance(item, dict) and isinstance(item.get("type"), str) and any(p in item for p in _PART_PAYLOADS)
+    if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+        return False
+    return any(key in item for key in _PART_PAYLOADS.get(item["type"], ()))
 
 
 def _message_text(content: Any) -> str:
@@ -1271,7 +1287,10 @@ def _run_input_text(run_input: Any) -> str:
     elif _is_message(content):
         return _message_text(content.get("content"))
     if isinstance(content, (dict, list)):
-        return json.dumps(content, ensure_ascii=False, default=str)
+        try:
+            return json.dumps(content, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):  # a key JSON does not take, in a store that keeps live objects
+            pass
     return str(content)
 
 
