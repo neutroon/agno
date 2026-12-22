@@ -1217,6 +1217,37 @@ def get_run_input(run_dict: Dict[str, Any], is_workflow_run: bool = False) -> st
     return ""
 
 
+def _message_text(content: Any) -> str:
+    """The text of a message's content: a string, or a list of strings and text parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [part.get("text") if isinstance(part, dict) else part for part in content]
+        return " ".join(part for part in parts if isinstance(part, str) and part)
+    return ""
+
+
+def _run_input_text(run_input: Any) -> str:
+    """What the person sent, from a run's stored input (the serialized RunInput, or a bare string).
+
+    A message gives its text and a list gives its first user message's. A structured input has no
+    text of its own, so it is shown as compact JSON.
+    """
+    content = run_input.get("input_content") if isinstance(run_input, dict) else run_input
+    if not content:
+        return ""
+    if isinstance(content, list):
+        messages = [item for item in content if isinstance(item, dict) and "role" in item]
+        if not messages:
+            return _message_text(content) or json.dumps(content, ensure_ascii=False, default=str)
+        return next((text for m in messages if m["role"] == "user" and (text := _message_text(m.get("content")))), "")
+    if isinstance(content, dict):
+        if "role" in content and "content" in content:
+            return _message_text(content["content"])
+        return json.dumps(content, ensure_ascii=False, default=str)
+    return str(content)
+
+
 def get_session_name(session: Dict[str, Any]) -> str:
     """Get the session name from the given session dictionary"""
 
@@ -1250,19 +1281,22 @@ def get_session_name(session: Dict[str, Any]) -> str:
     else:
         runs_to_check = runs
 
-    # Find the first user message across runs
+    # Find what the person first sent. The run's own input comes before its messages: a running run
+    # has none yet, and a stored user message also holds the context added for the model.
     for r in runs_to_check:
         if r is None:
             continue
         run_dict = r if isinstance(r, dict) else r.to_dict()
 
-        for message in run_dict.get("messages") or []:
-            if message.get("role") == "user" and message.get("content"):
-                return message["content"]
+        name = _run_input_text(run_dict.get("input"))
+        if name:
+            return name
 
-        run_input = r.get("input")
-        if run_input is not None:
-            return stringify_input_content(run_input)
+        for message in run_dict.get("messages") or []:
+            if message.get("role") == "user":
+                name = _message_text(message.get("content"))
+                if name:
+                    return name
 
     return ""
 

@@ -1,0 +1,104 @@
+"""The derived name of an unnamed session is what the person sent, on every session schema."""
+
+import pytest
+
+from agno.models.message import Message
+from agno.os.schema import AgentSessionDetailSchema, SessionSchema, TeamSessionDetailSchema
+from agno.os.utils import get_session_name
+from agno.run.agent import RunInput, RunOutput
+from agno.run.base import RunStatus
+from agno.run.team import TeamRunInput, TeamRunOutput
+from agno.session import AgentSession, TeamSession
+
+TEXT = "أهلا، عايز تقرير المبيعات"
+# What a component with add_dependencies_to_context=True sends the model as the user message.
+SENT = f'{TEXT}\n\n<additional context>\n{{"business_name": "x"}}\n</additional context>'
+
+
+def _messages():
+    return [Message(role="system", content="prompt"), Message(role="user", content=SENT)]
+
+
+def _agent_session(input_content, *, finished, session_data=None):
+    run = RunOutput(
+        run_id="r1",
+        agent_id="a",
+        session_id="s",
+        status=RunStatus.completed if finished else RunStatus.running,
+        input=None if input_content is None else RunInput(input_content=input_content),
+        messages=_messages() if finished else None,
+    )
+    return AgentSession(session_id="s", agent_id="a", runs=[run], session_data=session_data, created_at=1)
+
+
+def _team_session(input_content, *, finished, session_data=None):
+    member = RunOutput(run_id="m1", agent_id="a", parent_run_id="r1", input=RunInput(input_content="delegated task"))
+    run = TeamRunOutput(
+        run_id="r1",
+        team_id="t",
+        session_id="s",
+        status=RunStatus.completed if finished else RunStatus.running,
+        input=None if input_content is None else TeamRunInput(input_content=input_content),
+        messages=_messages() if finished else None,
+    )
+    return TeamSession(session_id="s", team_id="t", runs=[member, run], session_data=session_data, created_at=1)
+
+
+BUILDERS = {
+    "agent": (_agent_session, AgentSessionDetailSchema),
+    "team": (_team_session, TeamSessionDetailSchema),
+}
+
+
+def _names(kind, input_content, **kwargs):
+    """The name on the list row and on the detail body."""
+    build, detail = BUILDERS[kind]
+    session = build(input_content, **kwargs)
+    row = SessionSchema.from_dict({**session.to_dict(), "session_type": kind})
+    return {row.session_name, detail.from_session(session).session_name}
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+@pytest.mark.parametrize("finished", [False, True], ids=["running", "finished"])
+@pytest.mark.parametrize(
+    "input_content",
+    [
+        TEXT,
+        Message(role="user", content=TEXT),
+        [Message(role="assistant", content="earlier"), Message(role="user", content=TEXT)],
+        [{"role": "user", "content": [{"type": "text", "text": TEXT}, {"type": "image_url", "image_url": "u"}]}],
+        [TEXT],
+    ],
+    ids=["str", "message", "messages", "content-parts", "strings"],
+)
+def test_name_is_what_the_person_sent(kind, finished, input_content):
+    assert _names(kind, input_content, finished=finished) == {TEXT}
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_structured_input_stays_readable(kind):
+    assert _names(kind, {"topic": TEXT}, finished=False) == {'{"topic": "' + TEXT + '"}'}
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_a_run_without_input_falls_back_to_its_first_user_message(kind):
+    assert _names(kind, None, finished=True) == {SENT}
+
+
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_a_set_name_wins(kind):
+    assert _names(kind, TEXT, finished=True, session_data={"session_name": "Mine"}) == {"Mine"}
+
+
+def test_no_runs_and_a_run_with_nothing_to_show():
+    assert get_session_name({"session_type": "team", "runs": None}) == ""
+    empty = {"team_id": "t", "input": {"input_content": ""}, "messages": []}
+    named = {"team_id": "t", "input": {"input_content": TEXT}}
+    assert get_session_name({"session_type": "team", "runs": [empty]}) == ""
+    assert get_session_name({"session_type": "team", "runs": [empty, named]}) == TEXT
+    only_media = {"team_id": "t", "input": {"images": [{"url": "u"}]}}
+    assert get_session_name({"session_type": "team", "runs": [only_media, named]}) == TEXT
+
+
+def test_an_input_stored_without_its_container():
+    assert get_session_name({"session_type": "agent", "runs": [{"agent_id": "a", "input": TEXT}]}) == TEXT
