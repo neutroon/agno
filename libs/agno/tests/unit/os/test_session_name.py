@@ -115,8 +115,10 @@ def test_an_input_stored_without_its_container():
         Message(role="user", images=[Image(content=b"png")]),
         [Message(role="user", images=[Image(content=b"png")])],
         [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+        Message(role="user"),
+        [Message(role="user")],
     ],
-    ids=["empty", "message", "messages", "part"],
+    ids=["empty", "message", "messages", "part", "unstored-media", "unstored-media-list"],
 )
 def test_an_input_with_no_text_never_shows_the_added_context_or_the_media(kind, input_content):
     assert _names(kind, input_content, finished=True) == {""}
@@ -154,3 +156,24 @@ def test_a_callers_own_records_are_not_messages_or_content_parts(kind, record):
 def test_an_input_json_cannot_hold_does_not_break_the_list():
     stored = {"agent_id": "a", "input": {"input_content": [{(2026, 1): 5}]}}
     assert get_session_name({"session_type": "agent", "runs": [stored]}) == "[{(2026, 1): 5}]"
+
+
+def test_a_list_that_does_not_start_with_a_message_is_shown_whole():
+    mixed = [{"name": "brief"}, {"role": "user", "content": "Sara"}]
+    assert _names("agent", mixed, finished=True) == {json.dumps(mixed)}
+
+
+def test_a_cut_emoji_in_a_structured_input_can_be_sent():
+    stored = {"agent_id": "a", "input": {"input_content": {"q": "\ud83d"}}}
+    assert get_session_name({"session_type": "agent", "runs": [stored]}) == '{"q": "?"}'
+
+
+def test_a_report_agentos_wrote_is_never_the_name():
+    image = {"agent_id": "a", "input": {"images": [{"url": "u"}]}}
+    report = {
+        "agent_id": "a",
+        "input": {"input_content": "Finished work report"},
+        "metadata": {"agno_finished_work_report": {"id": "x"}},
+    }
+    asked = {"agent_id": "a", "input": {"input_content": TEXT}}
+    assert get_session_name({"session_type": "agent", "runs": [image, report, asked]}) == TEXT
