@@ -2682,8 +2682,9 @@ class Workflow:
         from agno.run.agent import RunOutput
         from agno.run.base import BaseRunOutputEvent
         from agno.run.team import TeamRunOutput
+        from agno.utils.events import UNSTORED_EVENT_TYPES
 
-        if isinstance(event, (RunOutput, TeamRunOutput)):
+        if isinstance(event, (RunOutput, TeamRunOutput, *UNSTORED_EVENT_TYPES)):
             return event
 
         if isinstance(event, WorkflowCompletedEvent) and event.metrics is None:

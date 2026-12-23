@@ -1218,6 +1218,7 @@ RUNTIME_ONLY_FIELDS = (
     "skip_entrypoint_processing",
     "show_result",
     "stop_after_tool_call",
+    "stream_arguments",
     "prepare_confirmation",
     "pre_hook",
     "post_hook",
@@ -1340,6 +1341,9 @@ class Function(BaseModel):
     show_result: bool = False
     # If True, the agent will stop after the function call.
     stop_after_tool_call: bool = False
+    # If True, the arguments are sent as ToolCallArgsDelta events while the model writes them, when the run
+    # streams events and the model provides them. Off by default: arguments can hold secrets.
+    stream_arguments: bool = False
     # Hook that runs before the function is executed.
     # If defined, can accept the FunctionCall instance as a parameter.
     pre_hook: Optional[Callable] = None

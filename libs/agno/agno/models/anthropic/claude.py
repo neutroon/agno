@@ -11,7 +11,7 @@ from agno.exceptions import ModelProviderError, ModelRateLimitError
 from agno.metrics import MessageMetrics, StreamedUsage
 from agno.models.base import Model
 from agno.models.message import Citations, DocumentCitation, Message, UrlCitation
-from agno.models.response import ModelResponse
+from agno.models.response import ModelResponse, ModelResponseEvent
 from agno.run.agent import RunOutput
 from agno.tools.function import Function
 from agno.utils.log import log_debug, log_error, log_warning
@@ -855,22 +855,26 @@ class Claude(Model):
             if self._has_beta_features(response_format=response_format, tools=tools):
                 assistant_message.metrics.start_timer()
                 usage = _ClaudeStreamUsage(self)
+                tool_inputs = _ClaudeToolInputs()
                 with self.get_client().beta.messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     for chunk in stream:
+                        yield from tool_inputs.read(chunk)
                         yield from self._with_streamed_usage(chunk, usage, response_format=response_format)
             else:
                 assistant_message.metrics.start_timer()
                 usage = _ClaudeStreamUsage(self)
+                tool_inputs = _ClaudeToolInputs()
                 with self.get_client().messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     for chunk in stream:  # type: ignore
+                        yield from tool_inputs.read(chunk)
                         yield from self._with_streamed_usage(chunk, usage, response_format=response_format)
 
             assistant_message.metrics.stop_timer()
@@ -966,23 +970,29 @@ class Claude(Model):
             if self._has_beta_features(response_format=response_format, tools=tools):
                 assistant_message.metrics.start_timer()
                 usage = _ClaudeStreamUsage(self)
+                tool_inputs = _ClaudeToolInputs()
                 async with self.get_async_client().beta.messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     async for chunk in stream:
+                        for tool_input in tool_inputs.read(chunk):
+                            yield tool_input
                         for model_response in self._with_streamed_usage(chunk, usage, response_format=response_format):
                             yield model_response
             else:
                 assistant_message.metrics.start_timer()
                 usage = _ClaudeStreamUsage(self)
+                tool_inputs = _ClaudeToolInputs()
                 async with self.get_async_client().messages.stream(
                     model=self.id,
                     messages=chat_messages,  # type: ignore
                     **request_kwargs,
                 ) as stream:
                     async for chunk in stream:  # type: ignore
+                        for tool_input in tool_inputs.read(chunk):
+                            yield tool_input
                         for model_response in self._with_streamed_usage(chunk, usage, response_format=response_format):
                             yield model_response
 
@@ -1419,3 +1429,39 @@ class _ClaudeStreamUsage:
             return None
         self._so_far = usage
         return self._increments.increment(self._model._get_metrics(usage))
+
+
+class _ClaudeToolInputs:
+    """The tool inputs of one streamed Claude request, passed on as Claude writes them.
+
+    A block's id and name come with its start and its input as fragments that carry only the block's
+    index, so the open blocks are kept here, for this one request. Fragments are joined to about
+    FRAGMENT_SIZE characters, and the rest is sent when the block ends. The tool call itself is still
+    parsed from the finished block.
+    """
+
+    FRAGMENT_SIZE = 64
+
+    def __init__(self) -> None:
+        self._open: Dict[int, ModelResponse] = {}
+
+    def read(self, event: Any) -> Iterator[ModelResponse]:
+        event_type = getattr(event, "type", None)
+        if event_type == "content_block_start" and event.content_block.type == "tool_use":
+            self._start(event.index, event.content_block.id, event.content_block.name)
+        elif event_type == "content_block_delta" and event.delta.type == "input_json_delta":
+            tool_input = self._open.get(event.index)
+            if tool_input is not None:
+                tool_input.tool_args_delta = (tool_input.tool_args_delta or "") + event.delta.partial_json
+                if len(tool_input.tool_args_delta) >= self.FRAGMENT_SIZE:
+                    self._start(event.index, tool_input.tool_call_id, tool_input.tool_name)
+                    yield tool_input
+        elif event_type == "content_block_stop":
+            tool_input = self._open.pop(event.index, None)
+            if tool_input is not None and tool_input.tool_args_delta:
+                yield tool_input
+
+    def _start(self, index: int, tool_call_id: Optional[str], tool_name: Optional[str]) -> None:
+        self._open[index] = ModelResponse(
+            event=ModelResponseEvent.tool_call_args_delta.value, tool_call_id=tool_call_id, tool_name=tool_name
+        )

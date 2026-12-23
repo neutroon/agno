@@ -162,6 +162,7 @@ class RunEvent(str, Enum):
     post_hook_started = "PostHookStarted"
     post_hook_completed = "PostHookCompleted"
 
+    tool_call_args_delta = "ToolCallArgsDelta"
     tool_call_started = "ToolCallStarted"
     tool_call_completed = "ToolCallCompleted"
     tool_call_error = "ToolCallError"
@@ -424,6 +425,21 @@ class ReasoningCompletedEvent(BaseAgentRunEvent):
 
 
 @dataclass
+class ToolCallArgsDeltaEvent(BaseAgentRunEvent):
+    """One fragment of a tool call's JSON arguments, sent while the model writes them.
+
+    Fragments that share a `tool_call_id`, joined in order, are the call's arguments. They come before
+    the call's ToolCallStarted event, and only for a tool with `stream_arguments` set. A call whose
+    model request fails, or that the run refuses, is never started, so its fragments may stay unfinished.
+    """
+
+    event: str = RunEvent.tool_call_args_delta.value
+    tool_call_id: Optional[str] = None
+    tool_name: Optional[str] = None
+    tool_args_delta: str = ""
+
+
+@dataclass
 class ToolCallStartedEvent(BaseAgentRunEvent):
     event: str = RunEvent.tool_call_started.value
     tool: Optional[ToolExecution] = None
@@ -572,6 +588,7 @@ RunOutputEvent = Union[
     MemoryUpdateCompletedEvent,
     SessionSummaryStartedEvent,
     SessionSummaryCompletedEvent,
+    ToolCallArgsDeltaEvent,
     ToolCallStartedEvent,
     ToolCallCompletedEvent,
     ToolCallErrorEvent,
@@ -619,6 +636,7 @@ RUN_EVENT_TYPE_REGISTRY = {
     RunEvent.memory_update_completed.value: MemoryUpdateCompletedEvent,
     RunEvent.session_summary_started.value: SessionSummaryStartedEvent,
     RunEvent.session_summary_completed.value: SessionSummaryCompletedEvent,
+    RunEvent.tool_call_args_delta.value: ToolCallArgsDeltaEvent,
     RunEvent.tool_call_started.value: ToolCallStartedEvent,
     RunEvent.tool_call_completed.value: ToolCallCompletedEvent,
     RunEvent.tool_call_error.value: ToolCallErrorEvent,

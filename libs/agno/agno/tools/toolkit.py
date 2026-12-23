@@ -142,6 +142,7 @@ class Toolkit:
         cache_dir: Optional[str] = None,
         timeout: Optional[int] = None,
         auto_register: bool = True,
+        stream_arguments_tools: Optional[List[str]] = None,
     ):
         """Initialize a new Toolkit.
 
@@ -170,6 +171,8 @@ class Toolkit:
             auto_register (bool): Whether to automatically register all methods in the class.
             stop_after_tool_call_tools (Optional[List[str]]): List of function names that should stop the agent after execution.
             show_result_tools (Optional[List[str]]): List of function names whose results should be shown.
+            stream_arguments_tools (Optional[List[str]]): List of function names whose arguments are streamed as
+                events while the model writes them.
         """
         self.name: str = name
         self.id: str = id if id is not None else generate_id_from_name(name)
@@ -187,6 +190,7 @@ class Toolkit:
 
         self.stop_after_tool_call_tools: list[str] = stop_after_tool_call_tools or []
         self.show_result_tools: list[str] = show_result_tools or []
+        self.stream_arguments_tools: list[str] = stream_arguments_tools or []
 
         self._check_tools_filters(
             available_tools=[self._get_tool_name(tool) for tool in self.tools],
@@ -268,6 +272,13 @@ class Toolkit:
             if missing_show_result:
                 log_warning(f"Show result tool(s) not present in the toolkit: {', '.join(missing_show_result)}")
 
+        if self.stream_arguments_tools:
+            missing_stream_arguments = set(self.stream_arguments_tools) - set(available_tools)
+            if missing_stream_arguments:
+                log_warning(
+                    f"Stream arguments tool(s) not present in the toolkit: {', '.join(missing_stream_arguments)}"
+                )
+
     def _register_tools(self) -> None:
         """Register all sync tools."""
         for tool in self.tools:
@@ -323,6 +334,7 @@ class Toolkit:
                 external_execution=tool_name in self.external_execution_required_tools,
                 stop_after_tool_call=tool_name in self.stop_after_tool_call_tools,
                 show_result=tool_name in self.show_result_tools or tool_name in self.stop_after_tool_call_tools,
+                stream_arguments=tool_name in self.stream_arguments_tools,
             )
 
             if is_async:
@@ -430,6 +442,7 @@ class Toolkit:
             skip_entrypoint_processing=True,  # Parameters already processed by decorator
             show_result=show_result,
             stop_after_tool_call=stop_after,
+            stream_arguments=function.stream_arguments or tool_name in self.stream_arguments_tools,
             pre_hook=function.pre_hook,
             post_hook=function.post_hook,
             tool_hooks=function.tool_hooks,

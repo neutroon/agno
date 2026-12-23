@@ -54,6 +54,7 @@ from agno.utils.events import (
     create_team_reasoning_started_event,
     create_team_reasoning_step_event,
     create_team_run_output_content_event,
+    create_team_tool_call_args_delta_event,
     create_team_tool_call_completed_event,
     create_team_tool_call_error_event,
     create_team_tool_call_started_event,
@@ -1510,6 +1511,21 @@ def _handle_model_response_chunk(
                         events_to_skip=team.events_to_skip,
                         store_events=team.store_events,
                     )
+
+        # A fragment of a tool call's arguments: shown live, and no part of the run
+        elif model_response_event.event == ModelResponseEvent.tool_call_args_delta.value:
+            if stream_events and model_response_event.tool_call_id and model_response_event.tool_args_delta:
+                yield handle_event(  # type: ignore
+                    create_team_tool_call_args_delta_event(
+                        from_run_response=run_response,
+                        tool_call_id=model_response_event.tool_call_id,
+                        tool_name=model_response_event.tool_name,
+                        tool_args_delta=model_response_event.tool_args_delta,
+                    ),
+                    run_response,
+                    events_to_skip=team.events_to_skip,
+                    store_events=team.store_events,
+                )
 
         # Handle tool interruption events (HITL flow)
         elif model_response_event.event == ModelResponseEvent.tool_call_paused.value:
