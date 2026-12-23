@@ -1600,6 +1600,12 @@ class Model(ABC):
                         run_response=run_response,
                         compress_tool_results=_compress_tool_results,
                     ):
+                        if response.event == ModelResponseEvent.tool_call_args_delta.value:
+                            # Sent live only, and never cached: the finished tool call holds the same arguments
+                            function = _functions.get(response.tool_name or "")
+                            if function is not None and function.stream_arguments:
+                                yield response
+                            continue
                         if self.cache_response and isinstance(response, ModelResponse):
                             streaming_responses.append(response)
                         yield response
@@ -1900,6 +1906,12 @@ class Model(ABC):
                         run_response=run_response,
                         compress_tool_results=_compress_tool_results,
                     ):
+                        if model_response_delta.event == ModelResponseEvent.tool_call_args_delta.value:
+                            # Sent live only, and never cached: the finished tool call holds the same arguments
+                            function = _functions.get(model_response_delta.tool_name or "")
+                            if function is not None and function.stream_arguments:
+                                yield model_response_delta
+                            continue
                         if self.cache_response and isinstance(model_response_delta, ModelResponse):
                             streaming_responses.append(model_response_delta)
                         yield model_response_delta

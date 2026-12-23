@@ -148,6 +148,7 @@ class TeamRunEvent(str, Enum):
     post_hook_started = "TeamPostHookStarted"
     post_hook_completed = "TeamPostHookCompleted"
 
+    tool_call_args_delta = "TeamToolCallArgsDelta"
     tool_call_started = "TeamToolCallStarted"
     tool_call_completed = "TeamToolCallCompleted"
     tool_call_error = "TeamToolCallError"
@@ -432,6 +433,21 @@ class ReasoningCompletedEvent(BaseTeamRunEvent):
 
 
 @dataclass
+class ToolCallArgsDeltaEvent(BaseTeamRunEvent):
+    """One fragment of a tool call's JSON arguments, sent while the model writes them.
+
+    Fragments that share a `tool_call_id`, joined in order, are the call's arguments. They come before
+    the call's ToolCallStarted event, and only for a tool with `stream_arguments` set. A call whose
+    model request fails, or that the run refuses, is never started, so its fragments may stay unfinished.
+    """
+
+    event: str = TeamRunEvent.tool_call_args_delta.value
+    tool_call_id: Optional[str] = None
+    tool_name: Optional[str] = None
+    tool_args_delta: str = ""
+
+
+@dataclass
 class ToolCallStartedEvent(BaseTeamRunEvent):
     event: str = TeamRunEvent.tool_call_started.value
     tool: Optional[ToolExecution] = None
@@ -684,6 +700,7 @@ TeamRunOutputEvent = Union[
     MemoryUpdateCompletedEvent,
     SessionSummaryStartedEvent,
     SessionSummaryCompletedEvent,
+    ToolCallArgsDeltaEvent,
     ToolCallStartedEvent,
     ToolCallCompletedEvent,
     ToolCallErrorEvent,
@@ -735,6 +752,7 @@ TEAM_RUN_EVENT_TYPE_REGISTRY = {
     TeamRunEvent.memory_update_completed.value: MemoryUpdateCompletedEvent,
     TeamRunEvent.session_summary_started.value: SessionSummaryStartedEvent,
     TeamRunEvent.session_summary_completed.value: SessionSummaryCompletedEvent,
+    TeamRunEvent.tool_call_args_delta.value: ToolCallArgsDeltaEvent,
     TeamRunEvent.tool_call_started.value: ToolCallStartedEvent,
     TeamRunEvent.tool_call_completed.value: ToolCallCompletedEvent,
     TeamRunEvent.tool_call_error.value: ToolCallErrorEvent,

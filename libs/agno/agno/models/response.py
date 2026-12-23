@@ -12,6 +12,7 @@ from agno.tools.function import UserFeedbackQuestion, UserInputField
 class ModelResponseEvent(str, Enum):
     """Events that can be sent by the model provider"""
 
+    tool_call_args_delta = "ToolCallArgsDelta"
     tool_call_paused = "ToolCallPaused"
     tool_call_started = "ToolCallStarted"
     tool_call_completed = "ToolCallCompleted"
@@ -204,6 +205,11 @@ class ModelResponse:
     reasoning_tokens: Optional[int] = None
     cache_read_tokens: Optional[int] = None
     cache_write_tokens: Optional[int] = None
+
+    # A fragment of a tool call's JSON arguments (for tool_call_args_delta events)
+    tool_call_id: Optional[str] = None
+    tool_name: Optional[str] = None
+    tool_args_delta: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize ModelResponse to dictionary for caching."""

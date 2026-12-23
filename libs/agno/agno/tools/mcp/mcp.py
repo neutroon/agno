@@ -313,6 +313,7 @@ class MCPTools(Toolkit):
         external_execution_required_tools = kwargs.pop("external_execution_required_tools", None)
         stop_after_tool_call_tools = kwargs.pop("stop_after_tool_call_tools", None)
         show_result_tools = kwargs.pop("show_result_tools", None)
+        stream_arguments_tools = kwargs.pop("stream_arguments_tools", None)
 
         default_name = get_default_toolkit_name(url=url, command=command, server_params=server_params)
         super().__init__(name=name or default_name, **kwargs)
@@ -346,6 +347,7 @@ class MCPTools(Toolkit):
         self.external_execution_required_tools = external_execution_required_tools or []
         self.stop_after_tool_call_tools = stop_after_tool_call_tools or []
         self.show_result_tools = show_result_tools or []
+        self.stream_arguments_tools = stream_arguments_tools or []
         self.refresh_connection = refresh_connection
         self.tool_name_prefix = tool_name_prefix
         self.protocol_mode = protocol_mode
@@ -979,6 +981,7 @@ class MCPTools(Toolkit):
                         external_execution=tool_name in self.external_execution_required_tools,
                         stop_after_tool_call=stop_after,
                         show_result=show_result,
+                        stream_arguments=tool_name in self.stream_arguments_tools,
                         # Apply toolkit-level cache settings
                         cache_results=self.cache_results,
                         cache_dir=self.cache_dir,
