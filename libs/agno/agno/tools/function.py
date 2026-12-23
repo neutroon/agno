@@ -1278,6 +1278,7 @@ RUNTIME_ONLY_FIELDS = (
     "skip_entrypoint_processing",
     "show_result",
     "stop_after_tool_call",
+    "stream_arguments",
     # Decides whether the other calls of the same model response run, so it comes back with the tool
     "skip_other_tool_calls",
     "prepare_confirmation",
@@ -1417,6 +1418,9 @@ class Function(BaseModel):
     stop_after_tool_call: bool = False
     # A terminal opt-out must take precedence over other calls in the same model response.
     skip_other_tool_calls: bool = Field(default=False, exclude=True, repr=False)
+    # If True, the arguments are sent as ToolCallArgsDelta events while the model writes them, when the run
+    # streams events and the model provides them. Off by default: arguments can hold secrets.
+    stream_arguments: bool = False
     # Hook that runs before the function is executed.
     # If defined, can accept the FunctionCall instance as a parameter.
     pre_hook: Optional[Callable] = None
