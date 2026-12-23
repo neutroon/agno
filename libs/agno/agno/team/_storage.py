@@ -43,6 +43,7 @@ from agno.run.team import (
     TeamRunOutput,
 )
 from agno.session import TeamSession, WorkflowSession
+from agno.team._members import keep_stored_member_runs
 from agno.tools import Toolkit
 from agno.tools.function import Function
 from agno.utils.agent import (
@@ -182,6 +183,7 @@ def _read_session(
     if not team.db:
         raise ValueError("Db not initialized")
     session = team.db.get_session(session_id=session_id, session_type=session_type, user_id=user_id)
+    keep_stored_member_runs(getattr(session, "runs", None))
     return session  # type: ignore
 
 
@@ -198,6 +200,7 @@ async def _aread_session(
         session = await team.db.get_session(session_id=session_id, session_type=session_type, user_id=user_id)
     else:
         session = team.db.get_session(session_id=session_id, session_type=session_type, user_id=user_id)  # type: ignore[assignment]
+    keep_stored_member_runs(getattr(session, "runs", None))
     return session  # type: ignore
 
 
