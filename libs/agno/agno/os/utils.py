@@ -1217,6 +1217,25 @@ def get_run_input(run_dict: Dict[str, Any], is_workflow_run: bool = False) -> st
     return ""
 
 
+def _written_text(content: Any) -> str:
+    """The text a person wrote in a run's input: a string, a message (or the first user message of
+    a list of them), or the text parts of a list. "" for a structured input and for media alone."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict) and "role" in content:
+        return _written_text(content.get("content"))
+    if not isinstance(content, list) or not content:
+        return ""
+    if isinstance(content[0], dict) and "role" in content[0]:
+        users = [item for item in content if isinstance(item, dict) and item.get("role") == "user"]
+        return next((text for item in users if (text := _written_text(item.get("content")))), "")
+    parts = [
+        part.get("text") if isinstance(part, dict) and part.get("type") in ("text", "input_text") else part
+        for part in content
+    ]
+    return " ".join(part for part in parts if isinstance(part, str) and part)
+
+
 def get_session_name(session: Dict[str, Any]) -> str:
     """Get the session name from the given session dictionary"""
 
@@ -1250,19 +1269,33 @@ def get_session_name(session: Dict[str, Any]) -> str:
     else:
         runs_to_check = runs
 
-    # Find the first user message across runs
+    # Name it after what the person first wrote. The run's own input comes before its messages: a
+    # running run has none yet, and a stored user message also holds the context added for the model.
     for r in runs_to_check:
         if r is None:
             continue
         run_dict = r if isinstance(r, dict) else r.to_dict()
 
-        for message in run_dict.get("messages") or []:
-            if message.get("role") == "user" and message.get("content"):
-                return message["content"]
+        run_input = run_dict.get("input")
+        content = run_input.get("input_content") if isinstance(run_input, dict) else run_input
+        name = _written_text(content)
+        if name:
+            from agno.os.manager.finished_work import _is_report
 
-        run_input = r.get("input")
-        if run_input is not None:
-            return stringify_input_content(run_input)
+            if _is_report({"run_data": run_dict}):
+                continue  # AgentOS wrote this input, not the person
+            return name
+        if isinstance(content, str):
+            continue  # nothing was written: the message would show only the added context
+
+        # A structured input, or none
+        for message in run_dict.get("messages") or []:
+            if message.get("role") == "user" and (sent := _written_text(message.get("content"))):
+                return sent
+        if content is not None:
+            shown = stringify_input_content(content)
+            if isinstance(shown, str):  # it hands a message's list of parts back as it is
+                return shown
 
     return ""
 
