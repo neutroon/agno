@@ -32,6 +32,7 @@ from agno.run.team import (
     TeamRunOutput,
 )
 from agno.session import TeamSession
+from agno.team._members import carry_member_storage, member_storage
 from agno.tools import Toolkit
 from agno.tools.function import Function, entrypoint_accepts_media
 from agno.tools.toolkit import (
@@ -680,6 +681,7 @@ def _propagate_member_pause(
     member_run_response: Union[RunOutput, TeamRunOutput],
 ) -> None:
     """Copy HITL requirements from a paused member run to the team run response."""
+    carry_member_storage(member_run_response, member_storage(member_agent))
     if not member_run_response.requirements:
         return
     if run_response.requirements is None:

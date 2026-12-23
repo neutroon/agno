@@ -25,7 +25,7 @@ from agno.run.agent import RunOutput
 from agno.run.team import TeamRunOutput
 from agno.session import TeamSession, WorkflowSession
 from agno.session.summary import SessionSummary
-from agno.team._members import member_storage
+from agno.team._members import carried_member_storage, member_storage
 from agno.utils.agent import (
     aget_session_metrics_util,
     aget_session_name_util,
@@ -261,7 +261,7 @@ def _storage_view_of_spared_run(
 
     ``member`` is the already-resolved owner when the caller knows it;
     otherwise it is resolved from ``team``'s direct members
-    (_resolve_spared_member)."""
+    (_resolve_spared_member), or its flags are read from the run itself."""
     from copy import copy
 
     from agno.utils.agent import (
@@ -272,28 +272,30 @@ def _storage_view_of_spared_run(
 
     if member is None:
         member = _resolve_spared_member(team, member_response)
-    if member is None:
-        # The owning member cannot be resolved (e.g. callable Team.members). Store the strictest
-        # view: every storage flag treated as off, with the paused-aware tool scrub so the pending
-        # call stays resumable. References to uploaded objects stay so they remain deletable.
+    # Callable Team.members cannot be resolved here, so the run carries its member's flags to the save.
+    storage = member_storage(member) if member is not None else carried_member_storage(member_response)
+    if storage is None:
+        # The owning member is unknown. Store the strictest view: every storage flag treated as off,
+        # with the paused-aware tool scrub so the pending call stays resumable. References to uploaded
+        # objects stay so they remain deletable.
         view = copy(member_response)
         isolate_media_scrub_targets(view)
         scrub_media_from_run_output(view, keep_references=team.media_storage is not None and team.store_media)
         _scrub_tool_results_keeping_unresolved(view)
         scrub_history_messages_from_run_output(view)
         return view
-    if member_storage(member).keeps_all:
+    if storage.keeps_all:
         return member_response
 
     view = copy(member_response)
     # The spared run is shared with the live tree, and the media scrub rewrites
     # Message objects in place.
     isolate_media_scrub_targets(view)
-    if not member_storage(member).media:
+    if not storage.media:
         scrub_media_from_run_output(view)
-    if not member_storage(member).tool_messages:
+    if not storage.tool_messages:
         _scrub_tool_results_keeping_unresolved(view)
-    if not member_storage(member).history_messages:
+    if not storage.history_messages:
         scrub_history_messages_from_run_output(view)
     return view
 
