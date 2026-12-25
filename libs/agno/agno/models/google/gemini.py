@@ -1658,7 +1658,11 @@ class Gemini(Model):
         """
         metrics = MessageMetrics()
 
-        metrics.input_tokens = response_usage.prompt_token_count or 0
+        # What the built-in tools put into the context (the pages URL context read) is billed as
+        # input, and Google counts it apart from the prompt.
+        metrics.input_tokens = (response_usage.prompt_token_count or 0) + (
+            response_usage.tool_use_prompt_token_count or 0
+        )
         metrics.output_tokens = response_usage.candidates_token_count or 0
         if response_usage.thoughts_token_count is not None:
             metrics.reasoning_tokens = response_usage.thoughts_token_count or 0

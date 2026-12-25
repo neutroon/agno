@@ -331,3 +331,14 @@ async def test_a_trailing_usage_only_chunk_keeps_each_modes_token_semantics(use_
     assert _counts(run) == [2]
     _assert_details_sum(run)
     _assert_counts_match_citations(run)
+
+
+def test_page_tokens_of_url_context_are_counted_as_input():
+    """Google counts what a built-in tool read apart from the prompt, and bills it as input."""
+    from google.genai.types import GenerateContentResponseUsageMetadata
+
+    usage = GenerateContentResponseUsageMetadata(
+        prompt_token_count=27, tool_use_prompt_token_count=10309, candidates_token_count=45, total_token_count=10381
+    )
+    metrics = Gemini(id="gemini-test", api_key="k")._get_metrics(usage)
+    assert (metrics.input_tokens, metrics.output_tokens, metrics.total_tokens) == (10336, 45, 10381)
