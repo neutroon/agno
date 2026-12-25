@@ -6502,7 +6502,10 @@ def _group_requirements_for_continue(
 
     Returns entries of (routed_member, resolved_target_run_or_None, requirements).
     """
+    from agno.agent import Agent
+    from agno.team._init import _initialize_member
     from agno.team._tools import _find_member_route_by_id
+    from agno.team.team import Team
     from agno.utils.callables import get_resolved_members
     from agno.utils.team import get_member_id
 
@@ -6556,6 +6559,13 @@ def _group_requirements_for_continue(
                     merged = True
                     break
         if not merged:
+            # Members from a callable factory are built for this call and were never bound to the
+            # team, so a delegation's own setup is done here too: the member finds the team's media
+            # storage, model and result store. Doing it again for a listed member changes nothing.
+            if isinstance(member, (Agent, Team)):
+                _initialize_member(team, member)
+                if not team.send_media_to_model:
+                    member.send_media_to_model = False
             entries.append((member, target, list(reqs)))
 
     if _depth < _MAX_CONTINUE_PREFLIGHT_DEPTH:
