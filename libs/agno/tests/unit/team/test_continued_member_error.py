@@ -89,15 +89,19 @@ async def test_the_team_is_told_of_a_failed_member_async(tmp_path, stream, calla
 
 
 @pytest.mark.asyncio
-async def test_the_team_is_told_of_a_member_whose_continue_raised(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error, told", [(RuntimeError("no connection"), "no connection"), (TimeoutError(), "Timeout")])
+async def test_the_team_is_told_of_a_member_whose_continue_raised(tmp_path, monkeypatch, error, told):
     seen: List[List[Message]] = []
     db = str(tmp_path / "team.db")
     paused = await _team(db, seen, False).arun("go", session_id="s1")
+    acontinue_run = Agent.acontinue_run
 
-    async def fail(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("no connection")
+    async def finish_then_fail(*args: Any, **kwargs: Any) -> None:
+        await acontinue_run(*args, **kwargs)
+        raise error
 
-    monkeypatch.setattr(Agent, "acontinue_run", lambda self, *a, **k: fail())
+    monkeypatch.setattr(Agent, "acontinue_run", finish_then_fail)
     await _team(db, seen, False).acontinue_run(run_id=paused.run_id, session_id="s1", requirements=_confirmed(paused))
     result = next(m for m in seen[-1] if m.role == "tool").content
-    assert "[Apps]: Did not finish. Error: no connection" in result
+    assert f"[Apps]: Did not finish. Error: {told}" in result
+    assert "- create_product: created x" in result

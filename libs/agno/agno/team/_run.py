@@ -6636,7 +6636,9 @@ def _replace_member_response(
 
 
 def _member_result_text(
-    member: Union["Agent", "Team"], member_response: Optional[Union[RunOutput, TeamRunOutput]], error: Any = None
+    member: Union["Agent", "Team"],
+    member_response: Optional[Union[RunOutput, TeamRunOutput]],
+    error: Optional[BaseException] = None,
 ) -> str:
     """What the team's model is told of a member's continued run.
 
@@ -6651,10 +6653,13 @@ def _member_result_text(
     if error is None and member_response is not None and member_response.status != RunStatus.error:
         return f"[{name}]: {member_response.content or 'Task completed'}"
 
-    if member_response is not None:
+    reason: Any = None
+    if error is not None:
+        reason = str(error) or type(error).__name__
+    elif member_response is not None:
         errors = [e for e in member_response.events or [] if isinstance(e, (AgentRunErrorEvent, TeamRunErrorEvent))]
-        error = errors[-1].content if errors else member_response.content
-    parts = [f"[{name}]: Did not finish. Error: {error or 'the run ended without an output'}"]
+        reason = errors[-1].content if errors else member_response.content
+    parts = [f"[{name}]: Did not finish. Error: {reason or 'the run ended without an output'}"]
     done = [t for t in getattr(member_response, "tools", None) or [] if t.result is not None and not t.tool_call_error]
     if done:
         parts.append("Tool calls that finished before the error:")
@@ -6931,7 +6936,7 @@ async def _aroute_requirements_to_members(
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     member_results: List[str] = []
-    for (member, _, _), r in zip(groups, results):
+    for (member, member_run, _), r in zip(groups, results):
         if isinstance(r, RunNotContinuableError):
             # A member (e.g. a sub-team) refused the continue outright; the
             # paused state is intact, so surface it instead of completing
@@ -6939,7 +6944,7 @@ async def _aroute_requirements_to_members(
             raise r
         if isinstance(r, BaseException):
             log_warning(f"Member continue_run failed: {r}")
-            member_results.append(_member_result_text(member, None, error=r))
+            member_results.append(_member_result_text(member, member_run, error=r))
         elif isinstance(r, str):
             member_results.append(r)
     return member_results
