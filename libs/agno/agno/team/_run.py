@@ -6664,8 +6664,10 @@ def _member_result_text(
     if done:
         parts.append("Tool calls that finished before the error:")
         parts.extend(f"- {t.tool_name}: {t.result}" for t in done)
-    elif member_response is None:
-        parts.append("Tool calls it was allowed to make may have finished.")
+    # A run that raised, a remote member's above all, may not hold the results of the tools it ran
+    tools = getattr(member_response, "tools", None) or []
+    if member_response is None or (error is not None and any(t.result is None for t in tools)):
+        parts.append("Other tool calls it was allowed to make may have finished too.")
     return "\n".join(parts)
 
 
