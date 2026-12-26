@@ -105,3 +105,15 @@ async def test_the_team_is_told_of_a_member_whose_continue_raised(tmp_path, monk
     result = next(m for m in seen[-1] if m.role == "tool").content
     assert f"[Apps]: Did not finish. Error: {told}" in result
     assert "- create_product: created x" in result
+
+
+def test_the_team_is_told_a_tool_without_a_result_may_have_finished():
+    from agno.models.response import ToolExecution
+    from agno.run.agent import RunOutput
+    from agno.team._run import _member_result_text
+
+    member = Agent(name="Apps")
+    paused = RunOutput(tools=[ToolExecution(tool_name="create_product", requires_confirmation=True)])
+    for run in (paused, None):
+        text = _member_result_text(member, run, error=ConnectionError("dropped"))
+        assert "Error: dropped" in text and "may have finished" in text
