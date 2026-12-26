@@ -6635,6 +6635,35 @@ def _replace_member_response(
     ]
 
 
+def _member_result_text(
+    member: Union["Agent", "Team"], member_response: Optional[Union[RunOutput, TeamRunOutput]], error: Any = None
+) -> str:
+    """What the team's model is told of a member's continued run.
+
+    A run that failed says so, with the tool calls that did finish: an approved tool can have done
+    its work before the member's next model call failed, and a team told nothing would do it again.
+    """
+    from agno.run.agent import RunErrorEvent as AgentRunErrorEvent
+    from agno.run.team import RunErrorEvent as TeamRunErrorEvent
+    from agno.utils.team import get_member_id
+
+    name = member.name or get_member_id(member)
+    if error is None and member_response is not None and member_response.status != RunStatus.error:
+        return f"[{name}]: {member_response.content or 'Task completed'}"
+
+    if member_response is not None:
+        errors = [e for e in member_response.events or [] if isinstance(e, (AgentRunErrorEvent, TeamRunErrorEvent))]
+        error = errors[-1].content if errors else member_response.content
+    parts = [f"[{name}]: Did not finish. Error: {error or 'the run ended without an output'}"]
+    done = [t for t in getattr(member_response, "tools", None) or [] if t.result is not None and not t.tool_call_error]
+    if done:
+        parts.append("Tool calls that finished before the error:")
+        parts.extend(f"- {t.tool_name}: {t.result}" for t in done)
+    elif member_response is None:
+        parts.append("Tool calls it was allowed to make may have finished.")
+    return "\n".join(parts)
+
+
 def _route_requirements_to_members(
     team: "Team",
     run_response: TeamRunOutput,
@@ -6650,13 +6679,12 @@ def _route_requirements_to_members(
         List of member result strings.
     """
     from agno.remote.base import BaseRemote
-    from agno.utils.team import get_member_id, get_member_session_id
+    from agno.utils.team import get_member_session_id
 
     groups = _group_requirements_for_continue(team, run_response, session, run_context)
     member_results: List[str] = []
 
     for member, member_run_output, reqs in groups:
-        member_id = get_member_id(member) or ""
         member_run_id = reqs[0].member_run_id if reqs else None
 
         member_run_id = getattr(member_run_output, "run_id", None) if member_run_output is not None else member_run_id
@@ -6705,8 +6733,7 @@ def _route_requirements_to_members(
             # (member agents skip save_session when team_id is set)
             session.upsert_run(_member_run_for_storage(team, session, member_response))
 
-            content = getattr(member_response, "content", None) or "Task completed"
-            member_results.append(f"[{member.name or member_id}]: {content}")
+            member_results.append(_member_result_text(member, member_response))
 
         # Clear _member_run_response references to allow GC of the member RunOutput
         for req in reqs:
@@ -6807,7 +6834,7 @@ def _route_requirements_to_members_stream(
         _replace_member_response(run_response, member_response)
         if member_response is None:
             log_warning(f"Member {member_id} streaming did not yield a final RunOutput")
-            member_results.append(f"[{member.name or member_id}]: Task completed (no final output)")
+            member_results.append(_member_result_text(member, None))
         elif getattr(member_response, "is_paused", False):
             from agno.team._tools import _propagate_member_pause
 
@@ -6816,8 +6843,7 @@ def _route_requirements_to_members_stream(
             session.upsert_run(_member_run_for_storage(team, session, member_response))
         else:
             session.upsert_run(_member_run_for_storage(team, session, member_response))
-            content = getattr(member_response, "content", None) or "Task completed"
-            member_results.append(f"[{member.name or member_id}]: {content}")
+            member_results.append(_member_result_text(member, member_response))
 
         # Clear _member_run_response references to allow GC of the member RunOutput
         for req in reqs:
@@ -6838,7 +6864,7 @@ async def _aroute_requirements_to_members(
         List of member result strings.
     """
     from agno.remote.base import BaseRemote
-    from agno.utils.team import get_member_id, get_member_session_id
+    from agno.utils.team import get_member_session_id
 
     groups = _group_requirements_for_continue(team, run_response, session, run_context)
 
@@ -6850,7 +6876,6 @@ async def _aroute_requirements_to_members(
         member_run_output: Optional[Union[RunOutput, TeamRunOutput]],
         reqs: List["RunRequirement"],
     ) -> Optional[str]:
-        member_id = get_member_id(member) or ""
         member_run_id = reqs[0].member_run_id if reqs else None
 
         member_run_id = getattr(member_run_output, "run_id", None) if member_run_output is not None else member_run_id
@@ -6900,14 +6925,13 @@ async def _aroute_requirements_to_members(
             # (member agents skip save_session when team_id is set, so we do it here)
             session.upsert_run(await _amember_run_for_storage(team, session, member_response))
 
-            content = getattr(member_response, "content", None) or "Task completed"
-            return f"[{member.name or member_id}]: {content}"
+            return _member_result_text(member, member_response)
 
     tasks = [_continue_member(member, member_run_output, reqs) for member, member_run_output, reqs in groups]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     member_results: List[str] = []
-    for r in results:
+    for (member, _, _), r in zip(groups, results):
         if isinstance(r, RunNotContinuableError):
             # A member (e.g. a sub-team) refused the continue outright; the
             # paused state is intact, so surface it instead of completing
@@ -6915,6 +6939,7 @@ async def _aroute_requirements_to_members(
             raise r
         if isinstance(r, BaseException):
             log_warning(f"Member continue_run failed: {r}")
+            member_results.append(_member_result_text(member, None, error=r))
         elif isinstance(r, str):
             member_results.append(r)
     return member_results
@@ -7015,7 +7040,7 @@ async def _aroute_requirements_to_members_stream(
         _replace_member_response(run_response, member_response)
         if member_response is None:
             log_warning(f"Member {member_id} streaming did not yield a final RunOutput")
-            member_results.append(f"[{member.name or member_id}]: Task completed (no final output)")
+            member_results.append(_member_result_text(member, None))
         elif getattr(member_response, "is_paused", False):
             from agno.team._tools import _propagate_member_pause
 
@@ -7024,8 +7049,7 @@ async def _aroute_requirements_to_members_stream(
             session.upsert_run(await _amember_run_for_storage(team, session, member_response))
         else:
             session.upsert_run(await _amember_run_for_storage(team, session, member_response))
-            content = getattr(member_response, "content", None) or "Task completed"
-            member_results.append(f"[{member.name or member_id}]: {content}")
+            member_results.append(_member_result_text(member, member_response))
 
         # Clear _member_run_response references to allow GC of the member RunOutput
         for req in reqs:
