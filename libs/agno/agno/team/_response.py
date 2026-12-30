@@ -29,7 +29,7 @@ from agno.models.message import Message
 from agno.models.response import ModelResponse, ModelResponseEvent, merge_tool_executions
 from agno.reasoning.step import NextAction, ReasoningStep, ReasoningSteps
 from agno.run import RunContext
-from agno.run.agent import RUN_OUTPUT_EVENT_TYPES, RunOutput, RunOutputEvent
+from agno.run.agent import RUN_OUTPUT_EVENT_TYPES, ModelAttemptDiscardedEvent, RunOutput, RunOutputEvent
 from agno.run.messages import RunMessages
 from agno.run.requirement import RunRequirement
 from agno.run.team import (
@@ -38,6 +38,7 @@ from agno.run.team import (
     TeamRunOutput,
     TeamRunOutputEvent,
 )
+from agno.run.team import ModelAttemptDiscardedEvent as TeamModelAttemptDiscardedEvent
 from agno.session import TeamSession
 from agno.tools.function import Function
 from agno.utils.events import (
@@ -45,6 +46,7 @@ from agno.utils.events import (
     create_team_compression_started_event,
     create_team_followups_completed_event,
     create_team_followups_started_event,
+    create_team_model_attempt_discarded_event,
     create_team_model_request_completed_event,
     create_team_model_request_started_event,
     create_team_parser_model_response_completed_event,
@@ -68,6 +70,7 @@ from agno.utils.reasoning import (
     append_to_reasoning_content,
     update_run_output_with_reasoning,
 )
+from agno.utils.streamed_output import StreamedOutput
 from agno.utils.string import parse_response_dict_str, parse_response_model_str
 
 if TYPE_CHECKING:
@@ -437,6 +440,7 @@ def generate_response_with_output_model_stream(
 
     messages_for_output_model = _get_messages_for_output_model(team, run_messages.messages)
     model_response = ModelResponse(content="")
+    streamed = StreamedOutput(run_response, model_response)
 
     for model_response_event in team.output_model.response_stream(
         messages=messages_for_output_model, run_response=run_response
@@ -447,6 +451,7 @@ def generate_response_with_output_model_stream(
             run_response=run_response,
             full_model_response=model_response,
             model_response_event=model_response_event,
+            streamed=streamed,
         )
 
     # Update the TeamRunResponse content
@@ -522,6 +527,7 @@ async def agenerate_response_with_output_model_stream(
 
     messages_for_output_model = _get_messages_for_output_model(team, run_messages.messages)
     model_response = ModelResponse(content="")
+    streamed = StreamedOutput(run_response, model_response)
 
     model_response_stream = team.output_model.aresponse_stream(
         messages=messages_for_output_model, run_response=run_response
@@ -534,6 +540,7 @@ async def agenerate_response_with_output_model_stream(
                 run_response=run_response,
                 full_model_response=model_response,
                 model_response_event=model_response_event,
+                streamed=streamed,
             ):
                 yield event
     finally:
@@ -1006,6 +1013,7 @@ def _handle_model_response_stream(
     from agno.team._run import build_team_after_tool_results_callback
 
     full_model_response = ModelResponse()
+    streamed = StreamedOutput(run_response, full_model_response, intermediate=team.output_model is not None)
     for model_response_event in call_model_stream_with_fallback(
         team.model,
         team.fallback_config,
@@ -1029,6 +1037,7 @@ def _handle_model_response_stream(
         # Handle LLM request events and compression events from ModelResponse
         if isinstance(model_response_event, ModelResponse):
             if model_response_event.event == ModelResponseEvent.model_request_started.value:
+                streamed.start_request()
                 if stream_events:
                     yield handle_event(  # type: ignore
                         create_team_model_request_started_event(
@@ -1101,6 +1110,7 @@ def _handle_model_response_stream(
             parse_structured_output=should_parse_structured_output,
             session_state=session_state,
             run_context=run_context,
+            streamed=streamed,
         )
 
     # 3. Update TeamRunOutput
@@ -1172,6 +1182,7 @@ async def _ahandle_model_response_stream(
     from agno.team._run import abuild_team_after_tool_results_callback
 
     full_model_response = ModelResponse()
+    streamed = StreamedOutput(run_response, full_model_response, intermediate=team.output_model is not None)
     model_stream = acall_model_stream_with_fallback(
         team.model,
         team.fallback_config,
@@ -1197,6 +1208,7 @@ async def _ahandle_model_response_stream(
             # Handle LLM request events and compression events from ModelResponse
             if isinstance(model_response_event, ModelResponse):
                 if model_response_event.event == ModelResponseEvent.model_request_started.value:
+                    streamed.start_request()
                     if stream_events:
                         yield handle_event(  # type: ignore
                             create_team_model_request_started_event(
@@ -1269,6 +1281,7 @@ async def _ahandle_model_response_stream(
                 parse_structured_output=should_parse_structured_output,
                 session_state=session_state,
                 run_context=run_context,
+                streamed=streamed,
             ):
                 yield event
     finally:
@@ -1321,6 +1334,7 @@ def _handle_model_response_chunk(
     parse_structured_output: bool = False,
     session_state: Optional[Dict[str, Any]] = None,
     run_context: Optional[RunContext] = None,
+    streamed: Optional[StreamedOutput] = None,
 ) -> Iterator[Union[TeamRunOutputEvent, RunOutputEvent]]:
     if isinstance(model_response_event, RUN_OUTPUT_EVENT_TYPES) or isinstance(
         model_response_event, TEAM_RUN_OUTPUT_EVENT_TYPES
@@ -1352,10 +1366,18 @@ def _handle_model_response_chunk(
                     and hasattr(model_response_event, "content")
                     and isinstance(model_response_event.content, str)
                 ):
+                    if streamed is not None and (run_response.content is None or isinstance(run_response.content, str)):
+                        streamed.add_member(model_response_event.content, model_response_event.run_id)  # type: ignore
                     if run_response.content is None:
                         run_response.content = model_response_event.content
                     elif isinstance(run_response.content, str):
                         run_response.content += model_response_event.content
+
+                # A member's broken attempt leaves the content above too
+                if streamed is not None and isinstance(
+                    model_response_event, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)
+                ):
+                    streamed.discard_member(model_response_event.run_id, len(model_response_event.discarded_content))
 
             # We just bubble the event up
             yield handle_event(  # type: ignore
@@ -1369,12 +1391,32 @@ def _handle_model_response_chunk(
             return
     else:
         model_response_event = cast(ModelResponse, model_response_event)
-        # If a fallback model was activated, reset accumulated content
-        if model_response_event.event == ModelResponseEvent.fallback_model_activated.value:
-            full_model_response.content = None
-            full_model_response.reasoning_content = None
-            run_response.content = None
-            run_response.reasoning_content = None
+        # The model's request is made again, by itself or by a fallback model: drop what the attempt streamed
+        if model_response_event.event in (
+            ModelResponseEvent.model_attempt_discarded.value,
+            ModelResponseEvent.fallback_model_activated.value,
+        ):
+            if streamed is None:
+                return
+            if model_response_event.event == ModelResponseEvent.fallback_model_activated.value:
+                discarded = streamed.start_fallback()
+            elif model_response_event.discarded_content is not None:
+                discarded = streamed.discard_shown(
+                    model_response_event.run_id, len(model_response_event.discarded_content)
+                )
+            else:
+                discarded = streamed.discard_attempt()
+            # (With an output model, what this model streams is not the run's answer)
+            if discarded is not None and not streamed.intermediate:
+                yield handle_event(  # type: ignore
+                    create_team_model_attempt_discarded_event(run_response, discarded),
+                    run_response,
+                    events_to_skip=team.events_to_skip,
+                    store_events=team.store_events,
+                )
+            return
+        if model_response_event.event == ModelResponseEvent.model_request_started.value and streamed is not None:
+            streamed.start_request()
             return
         # If the model response is an assistant_response, yield a RunOutput
         if model_response_event.event == ModelResponseEvent.assistant_response.value:
@@ -1402,6 +1444,8 @@ def _handle_model_response_chunk(
                 elif isinstance(model_response_event.content, str):
                     full_model_response.content = (full_model_response.content or "") + model_response_event.content
                     run_response.content = full_model_response.content
+                    if streamed is not None:
+                        streamed.add(model_response_event.content, model_response_event.run_id)
                 should_yield = True
 
             # Process reasoning content
@@ -1484,6 +1528,8 @@ def _handle_model_response_chunk(
 
             # Only yield the chunk
             if should_yield:
+                if streamed is not None:
+                    streamed.show()
                 if content_type == "str":
                     yield handle_event(  # type: ignore
                         create_team_run_output_content_event(
@@ -1515,6 +1561,8 @@ def _handle_model_response_chunk(
         # A fragment of a tool call's arguments: shown live, and no part of the run
         elif model_response_event.event == ModelResponseEvent.tool_call_args_delta.value:
             if stream_events and model_response_event.tool_call_id and model_response_event.tool_args_delta:
+                if streamed is not None:
+                    streamed.show()
                 yield handle_event(  # type: ignore
                     create_team_tool_call_args_delta_event(
                         from_run_response=run_response,

@@ -44,6 +44,7 @@ from agno.utils.events import (
     create_compression_started_event,
     create_followups_completed_event,
     create_followups_started_event,
+    create_model_attempt_discarded_event,
     create_model_request_completed_event,
     create_model_request_started_event,
     create_parser_model_response_completed_event,
@@ -67,6 +68,7 @@ from agno.utils.reasoning import (
     append_to_reasoning_content,
     update_run_output_with_reasoning,
 )
+from agno.utils.streamed_output import StreamedOutput
 from agno.utils.string import parse_response_dict_str, parse_response_model_str
 
 ###########################################################################
@@ -635,6 +637,7 @@ def generate_response_with_output_model_stream(
     messages_for_output_model = get_messages_for_output_model(agent, run_messages.messages)
 
     model_response = ModelResponse(content="")
+    streamed = StreamedOutput(run_response, model_response)
 
     for model_response_event in agent.output_model.response_stream(
         messages=messages_for_output_model, run_response=run_response
@@ -646,6 +649,7 @@ def generate_response_with_output_model_stream(
             model_response=model_response,
             model_response_event=model_response_event,
             stream_events=stream_events,
+            streamed=streamed,
         )
 
     if stream_events:
@@ -716,6 +720,7 @@ async def agenerate_response_with_output_model_stream(
     messages_for_output_model = get_messages_for_output_model(agent, run_messages.messages)
 
     model_response = ModelResponse(content="")
+    streamed = StreamedOutput(run_response, model_response)
 
     model_response_stream = agent.output_model.aresponse_stream(
         messages=messages_for_output_model, run_response=run_response
@@ -730,6 +735,7 @@ async def agenerate_response_with_output_model_stream(
                 model_response=model_response,
                 model_response_event=model_response_event,
                 stream_events=stream_events,
+                streamed=streamed,
             ):
                 yield event
     finally:
@@ -1039,6 +1045,7 @@ def handle_model_response_stream(
         "reasoning_time_taken": 0.0,
     }
     model_response = ModelResponse(content="")
+    streamed = StreamedOutput(run_response, model_response, intermediate=agent.output_model is not None)
 
     # Get output_schema from run_context
     output_schema = run_context.output_schema if run_context else None
@@ -1076,6 +1083,7 @@ def handle_model_response_stream(
         # Handle LLM request events and compression events from ModelResponse
         if isinstance(model_response_event, ModelResponse):
             if model_response_event.event == ModelResponseEvent.model_request_started.value:
+                streamed.start_request()
                 if stream_events:
                     yield handle_event(  # type: ignore
                         create_model_request_started_event(
@@ -1148,6 +1156,7 @@ def handle_model_response_stream(
             stream_events=stream_events,
             session_state=session_state,
             run_context=run_context,
+            streamed=streamed,
         )
 
     # Update RunOutput
@@ -1203,6 +1212,7 @@ async def ahandle_model_response_stream(
         "reasoning_time_taken": 0.0,
     }
     model_response = ModelResponse(content="")
+    streamed = StreamedOutput(run_response, model_response, intermediate=agent.output_model is not None)
 
     # Get output_schema from run_context
     output_schema = run_context.output_schema if run_context else None
@@ -1243,6 +1253,7 @@ async def ahandle_model_response_stream(
             # Handle LLM request events and compression events from ModelResponse
             if isinstance(model_response_event, ModelResponse):
                 if model_response_event.event == ModelResponseEvent.model_request_started.value:
+                    streamed.start_request()
                     if stream_events:
                         yield handle_event(  # type: ignore
                             create_model_request_started_event(
@@ -1315,6 +1326,7 @@ async def ahandle_model_response_stream(
                 stream_events=stream_events,
                 session_state=session_state,
                 run_context=run_context,
+                streamed=streamed,
             ):
                 yield event
     finally:
@@ -1363,6 +1375,7 @@ def handle_model_response_chunk(
     stream_events: bool = False,
     session_state: Optional[Dict[str, Any]] = None,
     run_context: Optional[RunContext] = None,
+    streamed: Optional[StreamedOutput] = None,
 ) -> Iterator[RunOutputEvent]:
     from agno.run.workflow import WORKFLOW_RUN_OUTPUT_EVENT_TYPES
 
@@ -1386,12 +1399,32 @@ def handle_model_response_chunk(
         )
     else:
         model_response_event = cast(ModelResponse, model_response_event)
-        # If a fallback model was activated, reset accumulated content
-        if model_response_event.event == ModelResponseEvent.fallback_model_activated.value:
-            model_response.content = None
-            model_response.reasoning_content = None
-            run_response.content = None
-            run_response.reasoning_content = None
+        # The model's request is made again, by itself or by a fallback model: drop what the attempt streamed
+        if model_response_event.event in (
+            ModelResponseEvent.model_attempt_discarded.value,
+            ModelResponseEvent.fallback_model_activated.value,
+        ):
+            if streamed is None:
+                return
+            if model_response_event.event == ModelResponseEvent.fallback_model_activated.value:
+                discarded = streamed.start_fallback()
+            elif model_response_event.discarded_content is not None:
+                discarded = streamed.discard_shown(
+                    model_response_event.run_id, len(model_response_event.discarded_content)
+                )
+            else:
+                discarded = streamed.discard_attempt()
+            # (With an output model, what this model streams is not the run's answer)
+            if discarded is not None and not streamed.intermediate:
+                yield handle_event(  # type: ignore
+                    create_model_attempt_discarded_event(run_response, discarded),
+                    run_response,
+                    events_to_skip=agent.events_to_skip,  # type: ignore
+                    store_events=agent.store_events,
+                )
+            return
+        if model_response_event.event == ModelResponseEvent.model_request_started.value and streamed is not None:
+            streamed.start_request()
             return
         # If the model response is an assistant_response, yield a RunOutput
         if model_response_event.event == ModelResponseEvent.assistant_response.value:
@@ -1412,6 +1445,8 @@ def handle_model_response_chunk(
                     model_response.content = (model_response.content or "") + model_response_event.content
                     run_response.content = model_response.content
                     run_response.content_type = "str"
+                    if streamed is not None:
+                        streamed.add(model_response_event.content, model_response_event.run_id)
 
             # Process reasoning content
             if model_response_event.reasoning_content is not None:
@@ -1434,6 +1469,9 @@ def handle_model_response_chunk(
             # Handle citations (one chunk)
             if model_response_event.citations is not None:
                 run_response.citations = model_response_event.citations
+
+            if streamed is not None:
+                streamed.show()
 
             # Only yield if we have content to show
             if content_type != "str":
@@ -1554,6 +1592,8 @@ def handle_model_response_chunk(
         # A fragment of a tool call's arguments: shown live, and no part of the run
         elif model_response_event.event == ModelResponseEvent.tool_call_args_delta.value:
             if stream_events and model_response_event.tool_call_id and model_response_event.tool_args_delta:
+                if streamed is not None:
+                    streamed.show()
                 yield handle_event(  # type: ignore
                     create_tool_call_args_delta_event(
                         from_run_response=run_response,

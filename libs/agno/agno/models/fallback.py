@@ -314,17 +314,25 @@ def call_model_stream_with_fallback(
     """Call the primary model stream, falling back on failure.
 
     ``recover_from_overflow`` shrinks the payload and retries the same model before any fallback,
-    exactly as the non-streaming path does. A rejection for length arrives before the first
-    chunk, so nothing has been yielded yet and the retry is safe to start from scratch.
+    exactly as the non-streaming path does.
+
+    Each new attempt is announced first, by a model_attempt_discarded event (the same model again, if it
+    had streamed anything) or a fallback_model_activated one: what the broken attempt streamed is not
+    part of the answer.
     """
+    streamed = False
     try:
-        yield from model.response_stream(**kwargs)
+        for event in model.response_stream(**kwargs):
+            streamed = True
+            yield event
     except ModelProviderError as primary_error:
         if (
             recover_from_overflow is not None
             and _is_context_overflow(primary_error)
             and _recovered_from_overflow(recover_from_overflow)
         ):
+            if streamed:
+                yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
             try:
                 yield from model.response_stream(**kwargs)
                 return
@@ -358,9 +366,11 @@ async def acall_model_stream_with_fallback(
     Each stream is closed as soon as it is left: an async generator that is not closed runs its
     cleanup only when collected, after the run has stored the usage its request received.
     """
+    streamed = False
     events = model.aresponse_stream(**kwargs)
     try:
         async for event in events:
+            streamed = True
             yield event
     except ModelProviderError as primary_error:
         if (
@@ -368,6 +378,8 @@ async def acall_model_stream_with_fallback(
             and _is_context_overflow(primary_error)
             and await _arecovered_from_overflow(recover_from_overflow)
         ):
+            if streamed:
+                yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
             retry_events = model.aresponse_stream(**kwargs)
             try:
                 async for event in retry_events:
@@ -502,6 +514,9 @@ def _try_fallback_models_stream(
             return
         except ModelProviderError as e:
             log_warning(f"Fallback model '{fallback.id}' also failed: {str(e)}")
+            if i + 1 < len(fallback_models):
+                # The next model starts over: what this one streamed is dropped
+                yield ModelResponse(event=ModelResponseEvent.fallback_model_activated.value)
             continue
     raise primary_error
 
@@ -535,5 +550,8 @@ async def _atry_fallback_models_stream(
             return
         except ModelProviderError as e:
             log_warning(f"Fallback model '{fallback.id}' also failed: {str(e)}")
+            if i + 1 < len(fallback_models):
+                # The next model starts over: what this one streamed is dropped
+                yield ModelResponse(event=ModelResponseEvent.fallback_model_activated.value)
             continue
     raise primary_error
