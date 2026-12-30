@@ -30,6 +30,10 @@ _TERMINAL_STATUSES = {"COMPLETED", "CANCELLED", "ERROR", "PAUSED"}
 # Default polling interval in seconds for background run status checks
 _DEFAULT_POLL_INTERVAL = 30
 
+# How long one status request may take before it is sent again: well inside RUN_DEADLINE_MARGIN_SECONDS,
+# as the last one goes out at the run's deadline
+_POLL_REQUEST_TIMEOUT = 60
+
 
 def _to_form_value(v: Any) -> str:
     """Convert a payload value to a JSON-safe form string."""
@@ -615,8 +619,12 @@ class ScheduleExecutor:
         deadline = time.monotonic() + timeout_seconds
         company_routine = bool(json.loads(headers.get(AUTHORIZATION_HEADER, "{}")).get("company_routine"))
 
+        async def wait() -> None:
+            await asyncio.sleep(min(self.poll_interval, max(0.0, deadline - time.monotonic())))
+
+        last_request = False
         while True:
-            if time.monotonic() >= deadline:
+            if last_request:
                 return {
                     "status": "failed",
                     "status_code": None,
@@ -628,18 +636,23 @@ class ScheduleExecutor:
                     "requirements": None,
                 }
 
+            # Asked once more at the deadline: the run may have ended during the wait.
+            last_request = time.monotonic() >= deadline
             try:
                 resp = await client.request(
                     "GET",
                     poll_url,
                     headers=headers,
                     params={"session_id": session_id},
+                    timeout=_POLL_REQUEST_TIMEOUT,
                 )
             except Exception as exc:
                 log_warning(f"Poll request failed for run {run_id}: {exc}")
+                await wait()
                 continue
 
             if resp.status_code == 404:
+                await wait()
                 continue
 
             if resp.status_code >= 400:
@@ -658,6 +671,7 @@ class ScheduleExecutor:
                 data = resp.json()
             except (json.JSONDecodeError, ValueError) as e:
                 log_warning(f"Invalid JSON in poll response for run {run_id}: {str(e)}")
+                await wait()
                 continue
 
             run_status = data.get("status")
@@ -681,7 +695,7 @@ class ScheduleExecutor:
                     "requirements": run_requirements,
                 }
 
-            await asyncio.sleep(self.poll_interval)
+            await wait()
 
     # ------------------------------------------------------------------
     @staticmethod
