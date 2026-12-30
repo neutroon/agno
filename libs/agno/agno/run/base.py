@@ -50,6 +50,7 @@ class RunContext:
     # The run whose callable factories were already resolved into tools/knowledge/members, so a
     # later tool determination in the same run does not call them again
     callables_resolved_run_id: Optional[str] = field(default=None, repr=False, compare=False)
+
     def _bind_references(self, output: Any) -> None:
         # Keep the live output out of dataclass serialization and avoid retaining
         # the full run after execution. Standalone MCP contexts have no output.
