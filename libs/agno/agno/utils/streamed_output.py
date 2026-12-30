@@ -87,7 +87,8 @@ class StreamedOutput:
     """The output of one model loop as it streams into a run.
 
     The stream handlers add to `run_response` and `model_response` (their accumulator) as chunks come.
-    This remembers both as they were when the current model request started, and when the current
+    This remembers both as they were when the current model request started (and its current attempt, which
+    may go on from an earlier one), and when the current
     fallback model took over, to put them back when that attempt is thrown away: the model is asked
     again from the start of the request, so what the broken attempt streamed is not part of the answer.
     Metrics are not touched: the broken attempt was billed.
@@ -108,12 +109,16 @@ class StreamedOutput:
         self._member_text = StreamedText()
         self._before_members: Any = None
         self._shown = 0
-        self._initial = self._request = self._checkpoint()
+        self._initial = self._request = self._attempt = self._checkpoint()
         self._fallback: Optional[_Checkpoint] = None
 
     def start_request(self) -> None:
         """A model request starts: what came before it stays, whatever happens to it."""
-        self._request = self._checkpoint()
+        self._request = self._attempt = self._checkpoint()
+
+    def keep_attempt(self) -> None:
+        """The model is asked to go on from what the current attempt streamed: it stays if the next one breaks."""
+        self._attempt = self._checkpoint()
 
     def show(self) -> None:
         """Something of the current attempt was sent to the caller."""
@@ -132,7 +137,12 @@ class StreamedOutput:
         self._member_text.add(content, run_id)
 
     def discard_attempt(self) -> Optional[DiscardedOutput]:
-        """The current request is made again: drop what it streamed. None when it had streamed nothing."""
+        """The current attempt is made again: drop what it streamed. None when it had streamed nothing."""
+        return self._restore(self._attempt)
+
+    def discard_request(self) -> Optional[DiscardedOutput]:
+        """The current request starts from the beginning: drop what all its attempts streamed."""
+        self._attempt = self._request
         return self._restore(self._request)
 
     def start_fallback(self) -> Optional[DiscardedOutput]:
@@ -143,7 +153,7 @@ class StreamedOutput:
         so everything the first one wrote is.
         """
         discarded = self._restore(self._fallback or self._request)
-        self._request = self._fallback = self._checkpoint()
+        self._request = self._attempt = self._fallback = self._checkpoint()
         return discarded
 
     def discard_shown(self, run_id: Optional[str], length: int) -> Optional[DiscardedOutput]:

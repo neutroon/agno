@@ -24,6 +24,10 @@ class ModelResponseEvent(str, Enum):
     fallback_model_activated = "FallbackModelActivated"
     # The stream of a model request broke and the request is made again: what it sent so far is void
     model_attempt_discarded = "ModelAttemptDiscarded"
+    # The same, when what an earlier attempt of this request left to go on from is void too
+    model_request_discarded = "ModelRequestDiscarded"
+    # The model is asked to go on from what it sent so far: that stays, whatever happens to the next attempt
+    model_attempt_kept = "ModelAttemptKept"
 
 
 @dataclass

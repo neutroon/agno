@@ -1394,12 +1394,15 @@ def _handle_model_response_chunk(
         # The model's request is made again, by itself or by a fallback model: drop what the attempt streamed
         if model_response_event.event in (
             ModelResponseEvent.model_attempt_discarded.value,
+            ModelResponseEvent.model_request_discarded.value,
             ModelResponseEvent.fallback_model_activated.value,
         ):
             if streamed is None:
                 return
             if model_response_event.event == ModelResponseEvent.fallback_model_activated.value:
                 discarded = streamed.start_fallback()
+            elif model_response_event.event == ModelResponseEvent.model_request_discarded.value:
+                discarded = streamed.discard_request()
             elif model_response_event.discarded_content is not None:
                 discarded = streamed.discard_shown(
                     model_response_event.run_id, len(model_response_event.discarded_content)
@@ -1417,6 +1420,10 @@ def _handle_model_response_chunk(
             return
         if model_response_event.event == ModelResponseEvent.model_request_started.value and streamed is not None:
             streamed.start_request()
+            return
+        if model_response_event.event == ModelResponseEvent.model_attempt_kept.value:
+            if streamed is not None:
+                streamed.keep_attempt()
             return
         # If the model response is an assistant_response, yield a RunOutput
         if model_response_event.event == ModelResponseEvent.assistant_response.value:

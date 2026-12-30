@@ -316,7 +316,7 @@ def call_model_stream_with_fallback(
     ``recover_from_overflow`` shrinks the payload and retries the same model before any fallback,
     exactly as the non-streaming path does.
 
-    Each new attempt is announced first, by a model_attempt_discarded event (the same model again, if it
+    Each new attempt is announced first, by a model_request_discarded event (the same model again, if it
     had streamed anything) or a fallback_model_activated one: what the broken attempt streamed is not
     part of the answer.
     """
@@ -332,7 +332,7 @@ def call_model_stream_with_fallback(
             and _recovered_from_overflow(recover_from_overflow)
         ):
             if streamed:
-                yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
+                yield ModelResponse(event=ModelResponseEvent.model_request_discarded.value)
             try:
                 yield from model.response_stream(**kwargs)
                 return
@@ -379,7 +379,7 @@ async def acall_model_stream_with_fallback(
             and await _arecovered_from_overflow(recover_from_overflow)
         ):
             if streamed:
-                yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
+                yield ModelResponse(event=ModelResponseEvent.model_request_discarded.value)
             retry_events = model.aresponse_stream(**kwargs)
             try:
                 async for event in retry_events:

@@ -2,6 +2,7 @@ import asyncio
 import collections.abc
 import json
 from abc import ABC, abstractmethod
+from copy import copy
 from dataclasses import dataclass, field
 from hashlib import md5
 from pathlib import Path
@@ -110,6 +111,16 @@ class MessageData:
     response_provider_data: Optional[Dict[str, Any]] = None
 
     extra: Optional[Dict[str, Any]] = None
+
+    # What a cut-off attempt left for the next one to go on from (_keep_stream_attempt)
+    kept: Optional[Dict[str, Any]] = None
+
+
+def _copied(value: Any) -> Any:
+    """A copy of a value that a stream adds to in place."""
+    if isinstance(value, Audio):
+        return value.model_copy()
+    return copy(value) if isinstance(value, (list, dict)) else value
 
 
 def _log_messages(messages: List[Message]) -> None:
@@ -352,7 +363,8 @@ class Model(ABC):
 
         This method wraps the invoke_stream() call and retries on ModelProviderError
         with optional exponential backoff. Note that retries restart the entire stream:
-        before each one a model_attempt_discarded event says that what the failed attempt streamed is void.
+        before each one a model_attempt_discarded event says that what the failed attempt streamed is void
+        (or a model_attempt_kept one, when the guidance asks the model to go on from it).
         """
         last_exception: Optional[ModelProviderError] = None
         retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
@@ -395,7 +407,12 @@ class Model(ABC):
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
                 self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
-                yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
+                outcome = (
+                    ModelResponseEvent.model_attempt_kept
+                    if e.keep_streamed
+                    else ModelResponseEvent.model_attempt_discarded
+                )
+                yield ModelResponse(event=outcome.value)
 
                 yield from self._invoke_stream_with_retry(stream_data=stream_data, **kwargs, retry_with_guidance=True)
                 return  # Success, exit after regeneration
@@ -411,7 +428,8 @@ class Model(ABC):
 
         This method wraps the ainvoke_stream() call and retries on ModelProviderError
         with optional exponential backoff. Note that retries restart the entire stream:
-        before each one a model_attempt_discarded event says that what the failed attempt streamed is void.
+        before each one a model_attempt_discarded event says that what the failed attempt streamed is void
+        (or a model_attempt_kept one, when the guidance asks the model to go on from it).
         """
         last_exception: Optional[ModelProviderError] = None
         retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
@@ -455,7 +473,12 @@ class Model(ABC):
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
                 self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
-                yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
+                outcome = (
+                    ModelResponseEvent.model_attempt_kept
+                    if e.keep_streamed
+                    else ModelResponseEvent.model_attempt_discarded
+                )
+                yield ModelResponse(event=outcome.value)
 
                 async for response in self._ainvoke_stream_with_retry(
                     stream_data=stream_data, **kwargs, retry_with_guidance=True
@@ -559,14 +582,20 @@ class Model(ABC):
         """Drop what a failed streamed attempt gathered, before the request is made again.
 
         Everything but its usage, which was counted (_end_failed_stream_attempt) or, without run
-        metrics, goes on adding up in stream_data.
+        metrics, goes on adding up in stream_data, and but what an earlier attempt left to go on from.
         """
-        kept = {"response_metrics", "usage_received"}
-        for name, value in vars(MessageData()).items():
-            if name not in kept:
-                setattr(stream_data, name, value)
+        for name, value in {**vars(MessageData()), **(stream_data.kept or {})}.items():
+            if name not in ("response_metrics", "usage_received", "kept"):
+                setattr(stream_data, name, _copied(value))
         # (OpenAI's Responses API adds its tool calls to the message while it streams)
         assistant_message.tool_calls = None
+
+    @staticmethod
+    def _keep_stream_attempt(stream_data: MessageData, assistant_message: Message) -> None:
+        """Keep what a cut-off attempt gathered, which the next one goes on from, but its tool calls."""
+        stream_data.response_tool_calls = []
+        assistant_message.tool_calls = None
+        stream_data.kept = {name: _copied(value) for name, value in vars(stream_data).items() if name != "kept"}
 
     def to_dict(self) -> Dict[str, Any]:
         fields = {"name", "id", "provider"}
@@ -1519,6 +1548,10 @@ class Model(ABC):
                 self._discard_stream_attempt(stream_data, assistant_message)
                 yield response_delta
                 continue
+            if response_delta.event == ModelResponseEvent.model_attempt_kept.value:
+                self._keep_stream_attempt(stream_data, assistant_message)
+                yield response_delta
+                continue
             # Set TTFT when first chunk arrives (guard ensures first-call-wins)
             if run_response and run_response.metrics:
                 run_response.metrics.set_time_to_first_token()
@@ -1637,6 +1670,10 @@ class Model(ABC):
                         if response.event == ModelResponseEvent.model_attempt_discarded.value:
                             # Nothing of a broken attempt is cached
                             del streaming_responses[cached_before:]
+                            yield response
+                            continue
+                        if response.event == ModelResponseEvent.model_attempt_kept.value:
+                            cached_before = len(streaming_responses)
                             yield response
                             continue
                         if self.cache_response and isinstance(response, ModelResponse):
@@ -1835,6 +1872,10 @@ class Model(ABC):
                 self._discard_stream_attempt(stream_data, assistant_message)
                 yield response_delta
                 continue
+            if response_delta.event == ModelResponseEvent.model_attempt_kept.value:
+                self._keep_stream_attempt(stream_data, assistant_message)
+                yield response_delta
+                continue
             # Set TTFT when first chunk arrives (guard ensures first-call-wins)
             if run_response and run_response.metrics:
                 run_response.metrics.set_time_to_first_token()
@@ -1953,6 +1994,10 @@ class Model(ABC):
                         if model_response_delta.event == ModelResponseEvent.model_attempt_discarded.value:
                             # Nothing of a broken attempt is cached
                             del streaming_responses[cached_before:]
+                            yield model_response_delta
+                            continue
+                        if model_response_delta.event == ModelResponseEvent.model_attempt_kept.value:
+                            cached_before = len(streaming_responses)
                             yield model_response_delta
                             continue
                         if self.cache_response and isinstance(model_response_delta, ModelResponse):

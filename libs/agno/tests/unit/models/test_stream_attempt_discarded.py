@@ -287,6 +287,51 @@ def test_a_retry_with_guidance_drops_the_broken_attempt(kind, mode):
     assert [e.discarded_content for e in discards(events)] == [BROKEN]
 
 
+CUT = RetryableModelProviderError(original_error="cut", retry_guidance_message="Go on from there", keep_streamed=True)
+
+
+@each_kind
+@each_mode
+def test_a_reply_that_goes_on_from_where_it_was_cut_keeps_its_text(kind, mode):
+    ran = []
+
+    def save(part: int) -> str:
+        """Save a part."""
+        ran.append(part)
+        return "saved"
+
+    model = Scripted([text("Part one, "), call("save", '{"part": 1}'), CUT], [text("part two.")])
+    runner = Agent(model=model, tools=[save]) if kind == "agent" else Team(members=[], model=model, tools=[save])
+    events, output = run(runner, mode)
+    assert output.content == "Part one, part two." == shown(events, "" if kind == "agent" else "Team")
+    assert assistant_texts(output) == ["Part one, part two."]
+    assert discards(events) == [] and ran == []
+
+
+@each_kind
+@each_mode
+def test_a_break_after_a_cut_drops_only_what_came_after_it(kind, mode):
+    model = Scripted([text("Part one, "), CUT], [text("part t"), DOWN], [text("part two.")], retries=1)
+    runner = Agent(model=model) if kind == "agent" else Team(members=[], model=model)
+    events, output = run(runner, mode)
+    assert output.content == "Part one, part two." == shown(events, "" if kind == "agent" else "Team")
+    assert assistant_texts(output) == ["Part one, part two."]
+    assert [e.discarded_content for e in discards(events)] == ["part t"]
+
+
+@each_kind
+@each_mode
+def test_a_fallback_model_after_a_cut_starts_the_answer_over(kind, mode):
+    models: dict = {
+        "model": Scripted([text("Part one, "), CUT], [text("part t"), DOWN]),
+        "fallback_models": [Scripted([text(ANSWER)], id="fallback")],
+    }
+    runner = Agent(**models) if kind == "agent" else Team(members=[], **models)
+    events, output = run(runner, mode)
+    assert output.content == ANSWER == shown(events, "" if kind == "agent" else "Team")
+    assert assistant_texts(output) == [ANSWER]
+
+
 @each_kind
 @each_mode
 @each_via
@@ -480,6 +525,6 @@ def test_a_context_overflow_in_the_middle_of_a_stream(mode):
 
         responses = asyncio.run(collect())
     names = [SimpleNamespace(event=r.event, content=r.content) for r in responses]
-    at = next(i for i, r in enumerate(names) if r.event == ModelResponseEvent.model_attempt_discarded.value)
+    at = next(i for i, r in enumerate(names) if r.event == ModelResponseEvent.model_request_discarded.value)
     assert [r.content for r in names[:at] if r.content] == [BROKEN]
     assert [r.content for r in names[at:] if r.content] == [ANSWER]
