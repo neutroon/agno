@@ -43,9 +43,17 @@ from agno.media import Audio, File, Image, Video
 from agno.metrics import MessageMetrics, ModelType, ToolCallMetrics
 from agno.models.message import Citations, Message, union_search_queries
 from agno.models.response import ModelResponse, ModelResponseEvent, ToolExecution
-from agno.run.agent import RUN_OUTPUT_EVENT_TYPES, CustomEvent, RunContentEvent, RunOutput, RunOutputEvent
+from agno.run.agent import (
+    RUN_OUTPUT_EVENT_TYPES,
+    CustomEvent,
+    ModelAttemptDiscardedEvent,
+    RunContentEvent,
+    RunOutput,
+    RunOutputEvent,
+)
 from agno.run.requirement import RunRequirement
 from agno.run.team import TEAM_RUN_OUTPUT_EVENT_TYPES, TeamRunOutput, TeamRunOutputEvent
+from agno.run.team import ModelAttemptDiscardedEvent as TeamModelAttemptDiscardedEvent
 from agno.run.team import RunContentEvent as TeamRunContentEvent
 from agno.run.workflow import WORKFLOW_RUN_OUTPUT_EVENT_TYPES
 from agno.tools.function import (
@@ -58,6 +66,7 @@ from agno.tools.function import (
 )
 from agno.utils.log import log_debug, log_error, log_info, log_warning
 from agno.utils.media_offload import has_model_payload
+from agno.utils.streamed_output import StreamedText
 from agno.utils.timer import Timer
 from agno.utils.tools import get_function_call_for_tool_call, get_function_call_for_tool_execution
 
@@ -101,6 +110,18 @@ class MessageData:
     response_provider_data: Optional[Dict[str, Any]] = None
 
     extra: Optional[Dict[str, Any]] = None
+
+    # What a cut-off attempt left for the next one to go on from (_keep_stream_attempt)
+    kept: Optional[Dict[str, Any]] = None
+
+
+def _copied(value: Any) -> Any:
+    """A copy of a value that a stream adds to in place."""
+    if isinstance(value, Audio):
+        return value.model_copy()
+    if isinstance(value, dict):
+        return {key: _copied(item) for key, item in value.items()}
+    return [_copied(item) for item in value] if isinstance(value, list) else value
 
 
 def _log_messages(messages: List[Message]) -> None:
@@ -342,15 +363,14 @@ class Model(ABC):
         Invoke the model stream with retry logic for ModelProviderError.
 
         This method wraps the invoke_stream() call and retries on ModelProviderError
-        with optional exponential backoff. Note that retries restart the entire stream,
-        so the citations gathered from the failed attempt are dropped from stream_data.
+        with optional exponential backoff. Note that retries restart the entire stream:
+        before each one a model_attempt_discarded event says that what the failed attempt streamed is void
+        (or a model_attempt_kept one, when the guidance asks the model to go on from it).
         """
         last_exception: Optional[ModelProviderError] = None
         retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
 
         for attempt in range(self.retries + 1):
-            if stream_data is not None:
-                stream_data.response_citations = None
             try:
                 yield from self.invoke_stream(**kwargs)
                 return  # Success, exit the retry loop
@@ -369,6 +389,7 @@ class Model(ABC):
 
                     sleep(delay)
                     self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
+                    yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
                 else:
                     if self.retries > 0:
                         log_error(f"Model provider error after {self.retries + 1} attempts: {str(e)}")
@@ -387,6 +408,12 @@ class Model(ABC):
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
                 self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
+                outcome = (
+                    ModelResponseEvent.model_attempt_kept
+                    if e.keep_streamed
+                    else ModelResponseEvent.model_attempt_discarded
+                )
+                yield ModelResponse(event=outcome.value)
 
                 yield from self._invoke_stream_with_retry(stream_data=stream_data, **kwargs, retry_with_guidance=True)
                 return  # Success, exit after regeneration
@@ -401,15 +428,14 @@ class Model(ABC):
         Asynchronously invoke the model stream with retry logic for ModelProviderError.
 
         This method wraps the ainvoke_stream() call and retries on ModelProviderError
-        with optional exponential backoff. Note that retries restart the entire stream,
-        so the citations gathered from the failed attempt are dropped from stream_data.
+        with optional exponential backoff. Note that retries restart the entire stream:
+        before each one a model_attempt_discarded event says that what the failed attempt streamed is void
+        (or a model_attempt_kept one, when the guidance asks the model to go on from it).
         """
         last_exception: Optional[ModelProviderError] = None
         retries_with_guidance_count = kwargs.pop("retries_with_guidance_count", 0)
 
         for attempt in range(self.retries + 1):
-            if stream_data is not None:
-                stream_data.response_citations = None
             try:
                 async for response in self.ainvoke_stream(**kwargs):
                     yield response
@@ -429,6 +455,7 @@ class Model(ABC):
 
                     await asyncio.sleep(delay)
                     self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
+                    yield ModelResponse(event=ModelResponseEvent.model_attempt_discarded.value)
                 else:
                     if self.retries > 0:
                         log_error(f"Model provider error after {self.retries + 1} attempts: {str(e)}")
@@ -447,6 +474,12 @@ class Model(ABC):
                 # Append the guidance message to help the model avoid the error in the next invoke.
                 kwargs["messages"].append(Message(role="user", content=e.retry_guidance_message, temporary=True))
                 self._end_failed_stream_attempt(stream_data, kwargs.get("run_response"))
+                outcome = (
+                    ModelResponseEvent.model_attempt_kept
+                    if e.keep_streamed
+                    else ModelResponseEvent.model_attempt_discarded
+                )
+                yield ModelResponse(event=outcome.value)
 
                 async for response in self._ainvoke_stream_with_retry(
                     stream_data=stream_data, **kwargs, retry_with_guidance=True
@@ -544,6 +577,28 @@ class Model(ABC):
         stream_data.usage_received = False
         stream_data.response_metrics = MessageMetrics()
         stream_data.response_metrics.start_timer()
+
+    @staticmethod
+    def _discard_stream_attempt(stream_data: MessageData, assistant_message: Message) -> None:
+        """Drop what a failed streamed attempt gathered, before the request is made again.
+
+        Everything but its usage, which was counted (_end_failed_stream_attempt) or, without run
+        metrics, goes on adding up in stream_data, and but what an earlier attempt left to go on from.
+        """
+        for name, value in {**vars(MessageData()), **(stream_data.kept or {})}.items():
+            if name not in ("response_metrics", "usage_received", "kept"):
+                setattr(stream_data, name, _copied(value))
+        # (OpenAI's Responses API adds its tool calls to the message while it streams)
+        assistant_message.tool_calls = None
+
+    @staticmethod
+    def _keep_stream_attempt(stream_data: MessageData, assistant_message: Message) -> None:
+        """Keep what a cut-off attempt gathered, which the next one goes on from, but its tool calls."""
+        stream_data.response_tool_calls = []
+        assistant_message.tool_calls = None
+        if stream_data.extra:
+            stream_data.extra.pop("tool_ids", None)
+        stream_data.kept = {name: _copied(value) for name, value in vars(stream_data).items() if name != "kept"}
 
     def to_dict(self) -> Dict[str, Any]:
         fields = {"name", "id", "provider"}
@@ -1492,6 +1547,14 @@ class Model(ABC):
             run_response=run_response,
             compress_tool_results=compress_tool_results,
         ):
+            if response_delta.event == ModelResponseEvent.model_attempt_discarded.value:
+                self._discard_stream_attempt(stream_data, assistant_message)
+                yield response_delta
+                continue
+            if response_delta.event == ModelResponseEvent.model_attempt_kept.value:
+                self._keep_stream_attempt(stream_data, assistant_message)
+                yield response_delta
+                continue
             # Set TTFT when first chunk arrives (guard ensures first-call-wins)
             if run_response and run_response.metrics:
                 run_response.metrics.set_time_to_first_token()
@@ -1589,6 +1652,7 @@ class Model(ABC):
                 self._ensure_message_metrics_initialized(assistant_message)
                 # Generate response
                 stream_completed = False
+                cached_before = len(streaming_responses)
                 try:
                     for response in self.process_response_stream(
                         messages=messages,
@@ -1605,6 +1669,15 @@ class Model(ABC):
                             function = _functions.get(response.tool_name or "")
                             if function is not None and function.stream_arguments:
                                 yield response
+                            continue
+                        if response.event == ModelResponseEvent.model_attempt_discarded.value:
+                            # Nothing of a broken attempt is cached
+                            del streaming_responses[cached_before:]
+                            yield response
+                            continue
+                        if response.event == ModelResponseEvent.model_attempt_kept.value:
+                            cached_before = len(streaming_responses)
+                            yield response
                             continue
                         if self.cache_response and isinstance(response, ModelResponse):
                             streaming_responses.append(response)
@@ -1798,6 +1871,14 @@ class Model(ABC):
             run_response=run_response,
             compress_tool_results=compress_tool_results,
         ):
+            if response_delta.event == ModelResponseEvent.model_attempt_discarded.value:
+                self._discard_stream_attempt(stream_data, assistant_message)
+                yield response_delta
+                continue
+            if response_delta.event == ModelResponseEvent.model_attempt_kept.value:
+                self._keep_stream_attempt(stream_data, assistant_message)
+                yield response_delta
+                continue
             # Set TTFT when first chunk arrives (guard ensures first-call-wins)
             if run_response and run_response.metrics:
                 run_response.metrics.set_time_to_first_token()
@@ -1895,6 +1976,7 @@ class Model(ABC):
                 self._ensure_message_metrics_initialized(assistant_message)
                 # Generate response
                 stream_completed = False
+                cached_before = len(streaming_responses)
                 try:
                     async for model_response_delta in self.aprocess_response_stream(
                         messages=messages,
@@ -1911,6 +1993,15 @@ class Model(ABC):
                             function = _functions.get(model_response_delta.tool_name or "")
                             if function is not None and function.stream_arguments:
                                 yield model_response_delta
+                            continue
+                        if model_response_delta.event == ModelResponseEvent.model_attempt_discarded.value:
+                            # Nothing of a broken attempt is cached
+                            del streaming_responses[cached_before:]
+                            yield model_response_delta
+                            continue
+                        if model_response_delta.event == ModelResponseEvent.model_attempt_kept.value:
+                            cached_before = len(streaming_responses)
+                            yield model_response_delta
                             continue
                         if self.cache_response and isinstance(model_response_delta, ModelResponse):
                             streaming_responses.append(model_response_delta)
@@ -2488,23 +2579,35 @@ class Model(ABC):
         function_call_output: str = ""
 
         if isinstance(function_execution_result.result, (GeneratorType, collections.abc.Iterator)):
+            streamed_output = StreamedText()
             try:
                 for item in function_execution_result.result:
                     # This function yields agent/team/workflow run events
                     if isinstance(item, _ALL_RUN_OUTPUT_EVENT_TYPES):
                         # We only capture content events for output accumulation
+                        if isinstance(item, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)):
+                            # The run took the end of its answer back: it is made again
+                            streamed_output.replace(item.run_id, item.remaining_content)
+                            if function_call.function.show_result:
+                                yield ModelResponse(
+                                    event=ModelResponseEvent.model_attempt_discarded.value,
+                                    run_id=item.run_id,
+                                    discarded_content=item.discarded_content,
+                                    remaining_content=item.remaining_content,
+                                )
+
                         if isinstance(item, RunContentEvent) or isinstance(item, TeamRunContentEvent):
                             if item.content is not None and isinstance(item.content, BaseModel):
-                                function_call_output += item.content.model_dump_json()
+                                streamed_output.add(item.content.model_dump_json(), item.run_id)
                             else:
                                 # Capture output
-                                function_call_output += item.content or ""
+                                streamed_output.add(item.content or "", item.run_id)
 
                             if function_call.function.show_result and item.content is not None:
-                                yield ModelResponse(content=item.content)
+                                yield ModelResponse(content=item.content, run_id=item.run_id)
 
                         if isinstance(item, CustomEvent):
-                            function_call_output += str(item)
+                            streamed_output.add(str(item))
                             item.tool_call_id = function_call.call_id
 
                         # For WorkflowCompletedEvent, extract content for final output
@@ -2513,9 +2616,9 @@ class Model(ABC):
                         if isinstance(item, WorkflowCompletedEvent):
                             if item.content is not None:
                                 if isinstance(item.content, BaseModel):
-                                    function_call_output += item.content.model_dump_json()
+                                    streamed_output.add(item.content.model_dump_json(), item.run_id)
                                 else:
-                                    function_call_output += str(item.content)
+                                    streamed_output.add(str(item.content))
 
                         # Yield the event itself to bubble it up. The isinstance guards
                         # above narrow item at runtime, but mypy cannot see through
@@ -2523,7 +2626,7 @@ class Model(ABC):
                         yield item  # type: ignore[misc]
 
                     else:
-                        function_call_output += str(item)
+                        streamed_output.add(str(item))
                         if function_call.function.show_result and item is not None:
                             yield ModelResponse(content=str(item))
             except RunCancelledException:
@@ -2534,6 +2637,7 @@ class Model(ABC):
                 )
                 function_call.error = str(e)
                 function_call_success = False
+            function_call_output = streamed_output.text
 
             # For generators, re-stop the timer after consumption
             # since the tool's work runs during iteration
@@ -3109,7 +3213,7 @@ class Model(ABC):
         # Create background tasks for each async generator
         async def process_async_generator(result, generator_id):
             function_call_success, function_call_timer, function_call, function_execution_result = result
-            function_call_output = ""
+            streamed_output = StreamedText()
             # For generators, resume the timer before consumption
             # since the generator is consumed only once every call of the batch returned
             elapsed_before_consumption = function_call_timer.elapsed
@@ -3120,18 +3224,31 @@ class Model(ABC):
                     # This function yields agent/team/workflow run events
                     if isinstance(item, _ALL_RUN_OUTPUT_EVENT_TYPES):
                         # We only capture content events
+                        if isinstance(item, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)):
+                            # The run took the end of its answer back: it is made again
+                            streamed_output.replace(item.run_id, item.remaining_content)
+                            if function_call.function.show_result:
+                                await event_queue.put(
+                                    ModelResponse(
+                                        event=ModelResponseEvent.model_attempt_discarded.value,
+                                        run_id=item.run_id,
+                                        discarded_content=item.discarded_content,
+                                        remaining_content=item.remaining_content,
+                                    )
+                                )
+
                         if isinstance(item, RunContentEvent) or isinstance(item, TeamRunContentEvent):
                             if item.content is not None and isinstance(item.content, BaseModel):
-                                function_call_output += item.content.model_dump_json()
+                                streamed_output.add(item.content.model_dump_json(), item.run_id)
                             else:
                                 # Capture output
-                                function_call_output += item.content or ""
+                                streamed_output.add(item.content or "", item.run_id)
 
                             if function_call.function.show_result and item.content is not None:
-                                await event_queue.put(ModelResponse(content=item.content))
+                                await event_queue.put(ModelResponse(content=item.content, run_id=item.run_id))
 
                         if isinstance(item, CustomEvent):
-                            function_call_output += str(item)
+                            streamed_output.add(str(item))
                             item.tool_call_id = function_call.call_id
 
                             # For WorkflowCompletedEvent, extract content for final output
@@ -3140,21 +3257,21 @@ class Model(ABC):
                             if isinstance(item, WorkflowCompletedEvent):
                                 if item.content is not None:
                                     if isinstance(item.content, BaseModel):
-                                        function_call_output += item.content.model_dump_json()
+                                        streamed_output.add(item.content.model_dump_json(), item.run_id)
                                     else:
-                                        function_call_output += str(item.content)
+                                        streamed_output.add(str(item.content))
 
                         # Put the event into the queue to be yielded
                         await event_queue.put(item)
 
                     # Yield custom events emitted by the tool
                     else:
-                        function_call_output += str(item)
+                        streamed_output.add(str(item))
                         if function_call.function.show_result and item is not None:
                             await event_queue.put(ModelResponse(content=str(item)))
 
                 # Store the final output for this generator
-                async_generator_outputs[generator_id] = (result, function_call_output, None)
+                async_generator_outputs[generator_id] = (result, streamed_output.text, None)
 
             except Exception as e:
                 # Store the exception
@@ -3255,29 +3372,41 @@ class Model(ABC):
                 # since the generator is consumed only once every call of the batch returned
                 elapsed_before_consumption = function_call_timer.elapsed
                 function_call_timer.start_time = function_call_timer.start() - elapsed_before_consumption
+                streamed_output = StreamedText()
                 try:
                     for item in function_call.result:
                         # This function yields agent/team/workflow run events
                         if isinstance(item, _ALL_RUN_OUTPUT_EVENT_TYPES):
                             # We only capture content events
+                            if isinstance(item, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)):
+                                # The run took the end of its answer back: it is made again
+                                streamed_output.replace(item.run_id, item.remaining_content)
+                                if function_call.function.show_result:
+                                    yield ModelResponse(
+                                        event=ModelResponseEvent.model_attempt_discarded.value,
+                                        run_id=item.run_id,
+                                        discarded_content=item.discarded_content,
+                                        remaining_content=item.remaining_content,
+                                    )
+
                             if isinstance(item, RunContentEvent) or isinstance(item, TeamRunContentEvent):
                                 if item.content is not None and isinstance(item.content, BaseModel):
-                                    function_call_output += item.content.model_dump_json()
+                                    streamed_output.add(item.content.model_dump_json(), item.run_id)
                                 else:
                                     # Capture output
-                                    function_call_output += item.content or ""
+                                    streamed_output.add(item.content or "", item.run_id)
 
                                 if function_call.function.show_result and item.content is not None:
-                                    yield ModelResponse(content=item.content)
+                                    yield ModelResponse(content=item.content, run_id=item.run_id)
 
                             elif isinstance(item, CustomEvent):
-                                function_call_output += str(item)
+                                streamed_output.add(str(item))
                                 item.tool_call_id = function_call.call_id
 
                             # Yield the event itself to bubble it up
                             yield item
                         else:
-                            function_call_output += str(item)
+                            streamed_output.add(str(item))
                             if function_call.function.show_result and item is not None:
                                 yield ModelResponse(content=str(item))
                 except RunCancelledException:
@@ -3288,6 +3417,7 @@ class Model(ABC):
                     )
                     function_call.error = str(e)
                     function_call_success = False
+                function_call_output = streamed_output.text
 
                 # For generators, re-stop the timer after consumption
                 # since the tool's work runs during iteration

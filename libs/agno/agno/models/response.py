@@ -22,6 +22,12 @@ class ModelResponseEvent(str, Enum):
     model_request_started = "ModelRequestStarted"
     model_request_completed = "ModelRequestCompleted"
     fallback_model_activated = "FallbackModelActivated"
+    # The stream of a model request broke and the request is made again: what it sent so far is void
+    model_attempt_discarded = "ModelAttemptDiscarded"
+    # The same, when what an earlier attempt of this request left to go on from is void too
+    model_request_discarded = "ModelRequestDiscarded"
+    # The model is asked to go on from what it sent so far: that stays, whatever happens to the next attempt
+    model_attempt_kept = "ModelAttemptKept"
 
 
 @dataclass
@@ -210,6 +216,12 @@ class ModelResponse:
     tool_call_id: Optional[str] = None
     tool_name: Optional[str] = None
     tool_args_delta: Optional[str] = None
+
+    # From a tool that shows another run's answer (show_result): that run, and for a model_attempt_discarded
+    # event the text that it dropped and its answer without it
+    run_id: Optional[str] = None
+    discarded_content: Optional[str] = None
+    remaining_content: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize ModelResponse to dictionary for caching."""

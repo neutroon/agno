@@ -431,6 +431,9 @@ class RetryableModelProviderError(Exception):
     original_error: Optional[str] = None
     # Guidance message to retry a model invocation after an error
     retry_guidance_message: Optional[str] = None
+    # The guidance asks the model to go on from what it streamed (a reply cut off at its length limit), so
+    # the text and reasoning streamed so far stay in the answer; its tool calls are dropped
+    keep_streamed: bool = False
 
 
 class RemoteServerUnavailableError(AgnoError):

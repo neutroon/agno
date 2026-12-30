@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from agno.media import Audio, Image
 from agno.models.message import Citations
@@ -13,6 +13,7 @@ from agno.run.agent import (
     FollowupsStartedEvent,
     MemoryUpdateCompletedEvent,
     MemoryUpdateStartedEvent,
+    ModelAttemptDiscardedEvent,
     ModelRequestCompletedEvent,
     ModelRequestStartedEvent,
     OutputModelResponseCompletedEvent,
@@ -55,6 +56,7 @@ from agno.run.team import FollowupsCompletedEvent as TeamFollowupsCompletedEvent
 from agno.run.team import FollowupsStartedEvent as TeamFollowupsStartedEvent
 from agno.run.team import MemoryUpdateCompletedEvent as TeamMemoryUpdateCompletedEvent
 from agno.run.team import MemoryUpdateStartedEvent as TeamMemoryUpdateStartedEvent
+from agno.run.team import ModelAttemptDiscardedEvent as TeamModelAttemptDiscardedEvent
 from agno.run.team import ModelRequestCompletedEvent as TeamModelRequestCompletedEvent
 from agno.run.team import ModelRequestStartedEvent as TeamModelRequestStartedEvent
 from agno.run.team import OutputModelResponseCompletedEvent as TeamOutputModelResponseCompletedEvent
@@ -91,6 +93,9 @@ from agno.run.team import ToolCallCompletedEvent as TeamToolCallCompletedEvent
 from agno.run.team import ToolCallErrorEvent as TeamToolCallErrorEvent
 from agno.run.team import ToolCallStartedEvent as TeamToolCallStartedEvent
 from agno.session.summary import SessionSummary
+
+if TYPE_CHECKING:
+    from agno.utils.streamed_output import DiscardedOutput
 
 
 def create_team_run_started_event(from_run_response: TeamRunOutput) -> TeamRunStartedEvent:
@@ -582,6 +587,34 @@ def create_team_reasoning_completed_event(
         run_id=from_run_response.run_id,
         content=content,
         content_type=content_type or "str",
+    )
+
+
+def create_model_attempt_discarded_event(
+    from_run_response: RunOutput, discarded: "DiscardedOutput"
+) -> ModelAttemptDiscardedEvent:
+    return ModelAttemptDiscardedEvent(
+        session_id=from_run_response.session_id,
+        agent_id=from_run_response.agent_id,  # type: ignore
+        agent_name=from_run_response.agent_name,  # type: ignore
+        run_id=from_run_response.run_id,
+        discarded_content=discarded.discarded_content,
+        remaining_content=discarded.remaining_content,
+        remaining_reasoning_content=discarded.remaining_reasoning_content,
+    )
+
+
+def create_team_model_attempt_discarded_event(
+    from_run_response: TeamRunOutput, discarded: "DiscardedOutput"
+) -> TeamModelAttemptDiscardedEvent:
+    return TeamModelAttemptDiscardedEvent(
+        session_id=from_run_response.session_id,
+        team_id=from_run_response.team_id,  # type: ignore
+        team_name=from_run_response.team_name,  # type: ignore
+        run_id=from_run_response.run_id,
+        discarded_content=discarded.discarded_content,
+        remaining_content=discarded.remaining_content,
+        remaining_reasoning_content=discarded.remaining_reasoning_content,
     )
 
 
@@ -1237,6 +1270,11 @@ def handle_event(
 ) -> Union[RunOutputEvent, TeamRunOutputEvent]:
     # We only store events that are not run_response_content events
     _events_to_skip: List[str] = [event.value for event in events_to_skip] if events_to_skip else []
+    # What an attempt took back means nothing without the content events it took back
+    if isinstance(event, ModelAttemptDiscardedEvent):
+        _events_to_skip += [event.event] if RunEvent.run_content.value in _events_to_skip else []
+    elif isinstance(event, TeamModelAttemptDiscardedEvent):
+        _events_to_skip += [event.event] if TeamRunEvent.run_content.value in _events_to_skip else []
     if store_events and event.event not in _events_to_skip and not isinstance(event, UNSTORED_EVENT_TYPES):
         if run_response.events is None:
             run_response.events = []

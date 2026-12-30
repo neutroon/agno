@@ -92,6 +92,9 @@ def get_deepseek_reasoning_stream(
                     if hasattr(event, "reasoning_content") and event.reasoning_content:
                         reasoning_content += event.reasoning_content
                         yield (event.reasoning_content, None)
+                elif event.event == RunEvent.model_attempt_discarded:
+                    # The request broke and is made again: what it had streamed is no part of the reasoning
+                    reasoning_content = event.remaining_reasoning_content
                 elif event.event == RunEvent.run_completed:
                     pass
     except Exception as e:
@@ -171,6 +174,9 @@ async def aget_deepseek_reasoning_stream(
                     if hasattr(event, "reasoning_content") and event.reasoning_content:
                         reasoning_content += event.reasoning_content
                         yield (event.reasoning_content, None)
+                elif event.event == RunEvent.model_attempt_discarded:
+                    # The request broke and is made again: what it had streamed is no part of the reasoning
+                    reasoning_content = event.remaining_reasoning_content
                 elif event.event == RunEvent.run_completed:
                     pass
     except Exception as e:

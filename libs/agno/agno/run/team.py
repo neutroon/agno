@@ -148,6 +148,8 @@ class TeamRunEvent(str, Enum):
     post_hook_started = "TeamPostHookStarted"
     post_hook_completed = "TeamPostHookCompleted"
 
+    model_attempt_discarded = "TeamModelAttemptDiscarded"
+
     tool_call_args_delta = "TeamToolCallArgsDelta"
     tool_call_started = "TeamToolCallStarted"
     tool_call_completed = "TeamToolCallCompleted"
@@ -433,6 +435,23 @@ class ReasoningCompletedEvent(BaseTeamRunEvent):
 
 
 @dataclass
+class ModelAttemptDiscardedEvent(BaseTeamRunEvent):
+    """What the model streamed since its last request started is dropped from the run: the request broke and is
+    made again, by the same model or by a fallback model.
+
+    Sent only when something had been streamed, just before the new attempt. The answer of the run (since it
+    started, or was last continued) is `remaining_content` now, and the run's reasoning `remaining_reasoning_content`;
+    `discarded_content` is the text dropped. A tool call of the run whose ToolCallArgsDelta events came, and no
+    ToolCallStarted event, is dropped too: it never ran. The usage of the broken attempt stays in the metrics.
+    """
+
+    event: str = TeamRunEvent.model_attempt_discarded.value
+    discarded_content: str = ""
+    remaining_content: str = ""
+    remaining_reasoning_content: str = ""
+
+
+@dataclass
 class ToolCallArgsDeltaEvent(BaseTeamRunEvent):
     """One fragment of a tool call's JSON arguments, sent while the model writes them.
 
@@ -700,6 +719,7 @@ TeamRunOutputEvent = Union[
     MemoryUpdateCompletedEvent,
     SessionSummaryStartedEvent,
     SessionSummaryCompletedEvent,
+    ModelAttemptDiscardedEvent,
     ToolCallArgsDeltaEvent,
     ToolCallStartedEvent,
     ToolCallCompletedEvent,
@@ -752,6 +772,7 @@ TEAM_RUN_EVENT_TYPE_REGISTRY = {
     TeamRunEvent.memory_update_completed.value: MemoryUpdateCompletedEvent,
     TeamRunEvent.session_summary_started.value: SessionSummaryStartedEvent,
     TeamRunEvent.session_summary_completed.value: SessionSummaryCompletedEvent,
+    TeamRunEvent.model_attempt_discarded.value: ModelAttemptDiscardedEvent,
     TeamRunEvent.tool_call_args_delta.value: ToolCallArgsDeltaEvent,
     TeamRunEvent.tool_call_started.value: ToolCallStartedEvent,
     TeamRunEvent.tool_call_completed.value: ToolCallCompletedEvent,

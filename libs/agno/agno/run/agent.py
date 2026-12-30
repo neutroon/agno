@@ -162,6 +162,8 @@ class RunEvent(str, Enum):
     post_hook_started = "PostHookStarted"
     post_hook_completed = "PostHookCompleted"
 
+    model_attempt_discarded = "ModelAttemptDiscarded"
+
     tool_call_args_delta = "ToolCallArgsDelta"
     tool_call_started = "ToolCallStarted"
     tool_call_completed = "ToolCallCompleted"
@@ -425,6 +427,23 @@ class ReasoningCompletedEvent(BaseAgentRunEvent):
 
 
 @dataclass
+class ModelAttemptDiscardedEvent(BaseAgentRunEvent):
+    """What the model streamed since its last request started is dropped from the run: the request broke and is
+    made again, by the same model or by a fallback model.
+
+    Sent only when something had been streamed, just before the new attempt. The answer of the run (since it
+    started, or was last continued) is `remaining_content` now, and the run's reasoning `remaining_reasoning_content`;
+    `discarded_content` is the text dropped. A tool call of the run whose ToolCallArgsDelta events came, and no
+    ToolCallStarted event, is dropped too: it never ran. The usage of the broken attempt stays in the metrics.
+    """
+
+    event: str = RunEvent.model_attempt_discarded.value
+    discarded_content: str = ""
+    remaining_content: str = ""
+    remaining_reasoning_content: str = ""
+
+
+@dataclass
 class ToolCallArgsDeltaEvent(BaseAgentRunEvent):
     """One fragment of a tool call's JSON arguments, sent while the model writes them.
 
@@ -588,6 +607,7 @@ RunOutputEvent = Union[
     MemoryUpdateCompletedEvent,
     SessionSummaryStartedEvent,
     SessionSummaryCompletedEvent,
+    ModelAttemptDiscardedEvent,
     ToolCallArgsDeltaEvent,
     ToolCallStartedEvent,
     ToolCallCompletedEvent,
@@ -636,6 +656,7 @@ RUN_EVENT_TYPE_REGISTRY = {
     RunEvent.memory_update_completed.value: MemoryUpdateCompletedEvent,
     RunEvent.session_summary_started.value: SessionSummaryStartedEvent,
     RunEvent.session_summary_completed.value: SessionSummaryCompletedEvent,
+    RunEvent.model_attempt_discarded.value: ModelAttemptDiscardedEvent,
     RunEvent.tool_call_args_delta.value: ToolCallArgsDeltaEvent,
     RunEvent.tool_call_started.value: ToolCallStartedEvent,
     RunEvent.tool_call_completed.value: ToolCallCompletedEvent,
