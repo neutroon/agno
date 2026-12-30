@@ -266,6 +266,60 @@ class TestExecutorPollRun:
         assert result["status"] == "success"
         assert call_count == 3
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("trouble", ["not_found", "request_error", "invalid_json"])
+    async def test_poll_waits_before_it_asks_again(self, trouble):
+        """An answer that says nothing about the run is asked again after poll_interval, not at once."""
+        executor = ScheduleExecutor(base_url="http://localhost:8000", internal_service_token="tok", poll_interval=30)
+        waits_before_request = []
+        slept = AsyncMock()
+
+        async def mock_request(*args, **kwargs):
+            waits_before_request.append([call.args[0] for call in slept.await_args_list])
+            resp = MagicMock(status_code=200)
+            if len(waits_before_request) == 3:
+                resp.json = MagicMock(return_value={"status": "COMPLETED"})
+            elif trouble == "not_found":
+                resp.status_code = 404
+            elif trouble == "request_error":
+                raise ConnectionError("refused")
+            else:
+                resp.json = MagicMock(side_effect=ValueError("not JSON"))
+            return resp
+
+        mock_client = AsyncMock()
+        mock_client.request = mock_request
+
+        with patch("agno.scheduler.executor.asyncio.sleep", slept):
+            result = await executor._poll_run(mock_client, {}, "agents", "a1", "run-1", "sess-1", 60)
+        assert result["status"] == "success"
+        assert waits_before_request == [[], [30], [30, 30]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ends_at, status", [(82, "success"), (200, "failed")])
+    async def test_poll_asks_once_more_at_the_deadline(self, ends_at, status):
+        """A wait never passes the deadline, and a run that ended during it is not taken for timed out."""
+        executor = ScheduleExecutor(base_url="http://localhost:8000", internal_service_token="tok", poll_interval=40)
+        clock = {"now": 0.0}
+        asked = []
+
+        async def sleep(seconds):
+            clock["now"] += seconds
+
+        async def mock_request(*args, **kwargs):
+            assert kwargs["timeout"] == 60
+            asked.append(clock["now"])
+            run_status = "COMPLETED" if clock["now"] >= ends_at else "RUNNING"
+            return MagicMock(status_code=200, json=MagicMock(return_value={"status": run_status}))
+
+        mock_client = AsyncMock()
+        mock_client.request = mock_request
+        with patch("agno.scheduler.executor.asyncio.sleep", sleep):
+            with patch("agno.scheduler.executor.time.monotonic", lambda: clock["now"]):
+                result = await executor._poll_run(mock_client, {}, "agents", "a1", "run-1", "sess-1", 100)
+        assert result["status"] == status
+        assert asked == [0, 40, 80, 100]
+
 
 class TestExecutorExecute:
     """Test the full execute() flow with mocked DB and endpoint."""
