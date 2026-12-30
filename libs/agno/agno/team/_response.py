@@ -1377,7 +1377,7 @@ def _handle_model_response_chunk(
                 if streamed is not None and isinstance(
                     model_response_event, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)
                 ):
-                    streamed.discard_member(model_response_event.run_id, len(model_response_event.discarded_content))
+                    streamed.discard_member(model_response_event.run_id, model_response_event.remaining_content)
 
             # We just bubble the event up
             yield handle_event(  # type: ignore
@@ -1403,14 +1403,15 @@ def _handle_model_response_chunk(
                 discarded = streamed.start_fallback()
             elif model_response_event.event == ModelResponseEvent.model_request_discarded.value:
                 discarded = streamed.discard_request()
-            elif model_response_event.discarded_content is not None:
+            elif model_response_event.remaining_content is not None:
                 discarded = streamed.discard_shown(
-                    model_response_event.run_id, len(model_response_event.discarded_content)
+                    model_response_event.run_id,
+                    discarded=model_response_event.discarded_content or "",
+                    remaining=model_response_event.remaining_content,
                 )
             else:
                 discarded = streamed.discard_attempt()
-            # (With an output model, what this model streams is not the run's answer)
-            if discarded is not None and not streamed.intermediate:
+            if discarded is not None:
                 yield handle_event(  # type: ignore
                     create_team_model_attempt_discarded_event(run_response, discarded),
                     run_response,
@@ -1530,6 +1531,8 @@ def _handle_model_response_chunk(
                     if run_response.images is None:
                         run_response.images = []
                     run_response.images.append(image)
+                if streamed is not None:
+                    streamed.add_images(model_response_event.images)
 
                 should_yield = True
 
@@ -1569,7 +1572,7 @@ def _handle_model_response_chunk(
         elif model_response_event.event == ModelResponseEvent.tool_call_args_delta.value:
             if stream_events and model_response_event.tool_call_id and model_response_event.tool_args_delta:
                 if streamed is not None:
-                    streamed.show()
+                    streamed.show(tool_call=True)
                 yield handle_event(  # type: ignore
                     create_team_tool_call_args_delta_event(
                         from_run_response=run_response,

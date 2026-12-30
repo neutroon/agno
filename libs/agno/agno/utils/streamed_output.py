@@ -1,16 +1,16 @@
 """What a model streams into a run, kept so that a thrown-away attempt can be taken back out of it."""
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-from agno.media import Audio
+from agno.media import Audio, Image
 from agno.models.response import ModelResponse
 from agno.run.agent import RunOutput
 from agno.run.team import TeamRunOutput
 
 
 class StreamedText:
-    """Text joined from the pieces of one or more runs, from which one run's last characters can be dropped.
+    """Text joined from the pieces of one or more runs, in which one run can take the end of its text back.
 
     Runs can stream at the same time (a team's members), so what one of them takes back is not
     always the end of the text.
@@ -18,6 +18,8 @@ class StreamedText:
 
     def __init__(self, pieces: Optional[List[Tuple[Optional[str], str]]] = None) -> None:
         self._pieces: List[Tuple[Optional[str], str]] = list(pieces or [])
+        # What each run had added before the text was cleared
+        self._cleared: Dict[Optional[str], str] = {}
 
     def __len__(self) -> int:
         return len(self._pieces)
@@ -32,24 +34,43 @@ class StreamedText:
         if text:
             self._pieces.append((run_id, text))
 
-    def drop(self, run_id: Optional[str], length: int) -> bool:
-        """Drop the last `length` characters that `run_id` added; whether any were there."""
-        dropped = False
-        index = len(self._pieces) - 1
-        while length > 0 and index >= 0:
-            piece_run_id, text = self._pieces[index]
-            if piece_run_id == run_id:
-                dropped = True
-                if len(text) > length:
-                    self._pieces[index] = (run_id, text[:-length])
-                else:
-                    del self._pieces[index]
-                length -= len(text)
-            index -= 1
-        return dropped
+    def clear(self) -> None:
+        for run_id, text in self._pieces:
+            self._cleared[run_id] = self._cleared.get(run_id, "") + text
+        self._pieces = []
+
+    def replace(self, run_id: Optional[str], remaining: str) -> bool:
+        """What `run_id` added is `remaining` now; whether that changed anything.
+
+        (Not "drop its last characters": a team's text holds its members' texts side by side, so what one
+        of them took back can lie in the middle of it.)
+        """
+        cleared = self._cleared.get(run_id, "")
+        if cleared.startswith(remaining):
+            remaining = ""
+        elif remaining.startswith(cleared):
+            remaining = remaining[len(cleared) :]
+        pieces: List[Tuple[Optional[str], str]] = []
+        changed_at: Optional[int] = None
+        for piece_run_id, text in self._pieces:
+            if piece_run_id != run_id:
+                pieces.append((piece_run_id, text))
+            elif changed_at is None and remaining.startswith(text):
+                pieces.append((run_id, text))
+                remaining = remaining[len(text) :]
+            elif changed_at is None:
+                changed_at = len(pieces)
+        if changed_at is None:
+            return False
+        if remaining:
+            pieces.insert(changed_at, (run_id, remaining))
+        self._pieces = pieces
+        return True
 
     def copy(self) -> "StreamedText":
-        return StreamedText(self._pieces)
+        copied = StreamedText(self._pieces)
+        copied._cleared = dict(self._cleared)
+        return copied
 
     def since(self, earlier: "StreamedText") -> str:
         """The text added since `earlier`, a copy of this one."""
@@ -75,7 +96,7 @@ class _Checkpoint:
     run_content: Any
     run_reasoning_content: Optional[str]
     run_audio: Optional[Audio]
-    run_images: Optional[list]
+    streamed_images: int
     run_citations: Any
     run_provider_data: Any
     member_text: StreamedText
@@ -88,10 +109,9 @@ class StreamedOutput:
 
     The stream handlers add to `run_response` and `model_response` (their accumulator) as chunks come.
     This remembers both as they were when the current model request started (and its current attempt, which
-    may go on from an earlier one), and when the current
-    fallback model took over, to put them back when that attempt is thrown away: the model is asked
-    again from the start of the request, so what the broken attempt streamed is not part of the answer.
-    Metrics are not touched: the broken attempt was billed.
+    may go on from an earlier one), and when the current fallback model took over, to put them back when that
+    attempt is thrown away: the model is asked again from the start of the request, so what the broken attempt
+    streamed is not part of the answer. Metrics are not touched: the broken attempt was billed.
     """
 
     def __init__(
@@ -108,6 +128,7 @@ class StreamedOutput:
         # A team's content also holds what its members stream, until the team itself writes
         self._member_text = StreamedText()
         self._before_members: Any = None
+        self._images: List[Image] = []
         self._shown = 0
         self._initial = self._request = self._attempt = self._checkpoint()
         self._fallback: Optional[_Checkpoint] = None
@@ -120,15 +141,21 @@ class StreamedOutput:
         """The model is asked to go on from what the current attempt streamed: it stays if the next one breaks."""
         self._attempt = self._checkpoint()
 
-    def show(self) -> None:
-        """Something of the current attempt was sent to the caller."""
-        self._shown += 1
+    def show(self, tool_call: bool = False) -> None:
+        """Something of the current attempt was sent to the caller (`tool_call`: a piece of a tool call)."""
+        # (With an output model, the text this model streams is not the run's answer: nothing to take back)
+        if tool_call or not self.intermediate:
+            self._shown += 1
+
+    def add_images(self, images: List[Image]) -> None:
+        """The model streamed these images into the run (a tool's images are not its attempt's)."""
+        self._images.extend(images)
 
     def add(self, content: Any, run_id: Optional[str] = None) -> None:
         """A chunk was added to the run's content (`run_id`: by a tool that shows that run's answer)."""
         if isinstance(content, str):
             self._text.add(content, run_id)
-        self._member_text = StreamedText()
+        self._member_text.clear()
 
     def add_member(self, content: str, run_id: Optional[str]) -> None:
         """A member's chunk is about to be added to the team's content."""
@@ -156,32 +183,33 @@ class StreamedOutput:
         self._request = self._attempt = self._fallback = self._checkpoint()
         return discarded
 
-    def discard_shown(self, run_id: Optional[str], length: int) -> Optional[DiscardedOutput]:
-        """A tool that shows a run's answer reports that the run dropped its last `length` characters."""
-        before = self._text.text
-        if not self._text.drop(run_id, length):
+    def discard_shown(self, run_id: Optional[str], discarded: str, remaining: str) -> Optional[DiscardedOutput]:
+        """A tool that shows a run's answer reports that the run dropped `discarded`, and has `remaining` left."""
+        if not self._text.replace(run_id, remaining):
             return None
         after = self._text.text
         has_text = len(self._text) > 0
         self.model_response.content = after if has_text else self._initial.content
         self.run_response.content = after if has_text else self._initial.run_content
-        self._member_text = StreamedText()
-        # (The text dropped is the end of `before` unless another run was streaming beside it.)
-        return self._discarded(before[len(after) :] if before.startswith(after) else "")
+        self._member_text.clear()
+        return None if self.intermediate else self._discarded(discarded)
 
-    def discard_member(self, run_id: Optional[str], length: int) -> None:
-        """A member dropped its last `length` characters: they leave the team's content too."""
-        if self._member_text.drop(run_id, length):
+    def discard_member(self, run_id: Optional[str], remaining: str) -> None:
+        """A member dropped the end of its answer, and has `remaining` left: the team's content follows."""
+        if self._member_text.replace(run_id, remaining):
             text = self._member_text.text
             before = self._before_members
             self.run_response.content = (before or "") + text if text else before
 
     def _discarded(self, text: str) -> DiscardedOutput:
         remaining = self.model_response.content
+        if self.intermediate:
+            text, remaining = "", ""
         return DiscardedOutput(
             discarded_content=text,
             remaining_content=remaining if isinstance(remaining, str) else "",
-            remaining_reasoning_content=self.model_response.reasoning_content or "",
+            # (The run's: a reasoning tool or model may have added to it too)
+            remaining_reasoning_content=self.run_response.reasoning_content or "",
         )
 
     def _checkpoint(self) -> _Checkpoint:
@@ -196,7 +224,7 @@ class StreamedOutput:
             run_content=run.content,
             run_reasoning_content=run.reasoning_content,
             run_audio=run.response_audio.model_copy() if run.response_audio is not None else None,
-            run_images=list(run.images) if run.images is not None else None,
+            streamed_images=len(self._images),
             run_citations=run.citations,
             run_provider_data=run.model_provider_data,
             member_text=self._member_text.copy(),
@@ -217,7 +245,10 @@ class StreamedOutput:
         run.content = at.run_content
         run.reasoning_content = at.run_reasoning_content
         run.response_audio = at.run_audio
-        run.images = list(at.run_images) if at.run_images is not None else None
+        dropped = {id(image) for image in self._images[at.streamed_images :]}
+        if dropped and run.images:
+            run.images = [image for image in run.images if id(image) not in dropped] or None
+        del self._images[at.streamed_images :]
         run.citations = at.run_citations
         run.model_provider_data = at.run_provider_data
         if self._shown == at.shown:

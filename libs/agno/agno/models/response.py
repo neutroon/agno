@@ -218,9 +218,10 @@ class ModelResponse:
     tool_args_delta: Optional[str] = None
 
     # From a tool that shows another run's answer (show_result): that run, and for a model_attempt_discarded
-    # event the end of its answer that it dropped
+    # event the text that it dropped and its answer without it
     run_id: Optional[str] = None
     discarded_content: Optional[str] = None
+    remaining_content: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize ModelResponse to dictionary for caching."""

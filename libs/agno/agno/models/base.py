@@ -2,7 +2,6 @@ import asyncio
 import collections.abc
 import json
 from abc import ABC, abstractmethod
-from copy import copy
 from dataclasses import dataclass, field
 from hashlib import md5
 from pathlib import Path
@@ -120,7 +119,9 @@ def _copied(value: Any) -> Any:
     """A copy of a value that a stream adds to in place."""
     if isinstance(value, Audio):
         return value.model_copy()
-    return copy(value) if isinstance(value, (list, dict)) else value
+    if isinstance(value, dict):
+        return {key: _copied(item) for key, item in value.items()}
+    return [_copied(item) for item in value] if isinstance(value, list) else value
 
 
 def _log_messages(messages: List[Message]) -> None:
@@ -595,6 +596,8 @@ class Model(ABC):
         """Keep what a cut-off attempt gathered, which the next one goes on from, but its tool calls."""
         stream_data.response_tool_calls = []
         assistant_message.tool_calls = None
+        if stream_data.extra:
+            stream_data.extra.pop("tool_ids", None)
         stream_data.kept = {name: _copied(value) for name, value in vars(stream_data).items() if name != "kept"}
 
     def to_dict(self) -> Dict[str, Any]:
@@ -2584,12 +2587,13 @@ class Model(ABC):
                         # We only capture content events for output accumulation
                         if isinstance(item, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)):
                             # The run took the end of its answer back: it is made again
-                            streamed_output.drop(item.run_id, len(item.discarded_content))
-                            if function_call.function.show_result and item.discarded_content:
+                            streamed_output.replace(item.run_id, item.remaining_content)
+                            if function_call.function.show_result:
                                 yield ModelResponse(
                                     event=ModelResponseEvent.model_attempt_discarded.value,
                                     run_id=item.run_id,
                                     discarded_content=item.discarded_content,
+                                    remaining_content=item.remaining_content,
                                 )
 
                         if isinstance(item, RunContentEvent) or isinstance(item, TeamRunContentEvent):
@@ -3222,13 +3226,14 @@ class Model(ABC):
                         # We only capture content events
                         if isinstance(item, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)):
                             # The run took the end of its answer back: it is made again
-                            streamed_output.drop(item.run_id, len(item.discarded_content))
-                            if function_call.function.show_result and item.discarded_content:
+                            streamed_output.replace(item.run_id, item.remaining_content)
+                            if function_call.function.show_result:
                                 await event_queue.put(
                                     ModelResponse(
                                         event=ModelResponseEvent.model_attempt_discarded.value,
                                         run_id=item.run_id,
                                         discarded_content=item.discarded_content,
+                                        remaining_content=item.remaining_content,
                                     )
                                 )
 
@@ -3375,12 +3380,13 @@ class Model(ABC):
                             # We only capture content events
                             if isinstance(item, (ModelAttemptDiscardedEvent, TeamModelAttemptDiscardedEvent)):
                                 # The run took the end of its answer back: it is made again
-                                streamed_output.drop(item.run_id, len(item.discarded_content))
-                                if function_call.function.show_result and item.discarded_content:
+                                streamed_output.replace(item.run_id, item.remaining_content)
+                                if function_call.function.show_result:
                                     yield ModelResponse(
                                         event=ModelResponseEvent.model_attempt_discarded.value,
                                         run_id=item.run_id,
                                         discarded_content=item.discarded_content,
+                                        remaining_content=item.remaining_content,
                                     )
 
                             if isinstance(item, RunContentEvent) or isinstance(item, TeamRunContentEvent):

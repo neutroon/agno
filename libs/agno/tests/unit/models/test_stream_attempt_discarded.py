@@ -5,6 +5,7 @@ result and the response cache, a ModelAttemptDiscarded event says so, and its us
 """
 
 import asyncio
+import importlib
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
@@ -14,7 +15,7 @@ from agno.agent import Agent
 from agno.db.base import SessionType
 from agno.db.in_memory import InMemoryDb
 from agno.exceptions import ModelProviderError, RetryableModelProviderError
-from agno.media import Audio
+from agno.media import Audio, Image
 from agno.metrics import MessageMetrics
 from agno.models.base import MessageData, Model
 from agno.models.fallback import FallbackConfig
@@ -26,6 +27,7 @@ from agno.run.team import TeamRunEvent, team_run_output_event_from_dict
 from agno.team import Team
 from agno.team.mode import TeamMode
 from agno.tools import tool
+from agno.tools.function import ToolResult
 from agno.utils.streamed_output import StreamedText
 
 BROKEN = "Hello, your ord"
@@ -321,6 +323,19 @@ def test_a_break_after_a_cut_drops_only_what_came_after_it(kind, mode):
 
 @each_kind
 @each_mode
+def test_what_a_cut_attempt_left_is_not_added_to_by_a_broken_one(kind, mode):
+    def blocks(name: str) -> ModelResponse:
+        return ModelResponse(content="x", provider_data={"server_tool_blocks": [name]})
+
+    runner = Agent if kind == "agent" else (lambda **settings: Team(members=[], **settings))
+    model = Scripted([blocks("kept"), CUT], [blocks("BROKEN"), DOWN], [blocks("good")], retries=1)
+    _, output = run(runner(model=model), mode)
+    assert output.content == "xx"
+    assert output.messages[-1].provider_data == {"server_tool_blocks": ["kept", "good"]}
+
+
+@each_kind
+@each_mode
 def test_a_fallback_model_after_a_cut_starts_the_answer_over(kind, mode):
     models: dict = {
         "model": Scripted([text("Part one, "), CUT], [text("part t"), DOWN]),
@@ -380,6 +395,91 @@ def test_an_output_model_takes_only_the_answer_of_its_last_attempt(mode, via):
     assert [e.discarded_content for e in discards(events)] == ([BROKEN] if via == "retry" else [])
 
 
+@each_mode
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_a_half_written_tool_call_is_announced_before_an_output_model_too(kind, mode):
+    @tool(stream_arguments=True)
+    def write(body: str = "") -> str:
+        """Write it."""
+        return "written"
+
+    model = Scripted([text("no"), args_delta("write", '{"bo'), DOWN], [text("notes")], retries=1)
+    settings: Any = dict(model=model, output_model=Scripted([text(ANSWER)]), tools=[write])
+    events, output = run(Agent(**settings) if kind == "agent" else Team(members=[], **settings), mode)
+    assert output.content == ANSWER
+    [event] = discards(events)
+    assert (event.discarded_content, event.remaining_content) == ("", "")
+
+
+@each_mode
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_a_tools_image_stays_and_a_broken_attempts_image_goes(kind, mode):
+    @tool
+    def draw() -> ToolResult:
+        """Draw it."""
+        return ToolResult(content="drawn", images=[Image(url="http://x/tool.png")])
+
+    broken = ModelResponse(images=[Image(url="http://x/broken.png")])
+    settings: Any = dict(
+        model=Scripted([DOWN]),
+        fallback_models=[Scripted([call("draw")], [broken, DOWN], id="one"), Scripted([text(ANSWER)], id="two")],
+        tools=[draw],
+    )
+    _, output = run(Agent(**settings) if kind == "agent" else Team(members=[], **settings), mode)
+    assert output.content == ANSWER
+    assert [image.url for image in output.images or []] == ["http://x/tool.png"]
+
+
+@each_mode
+@pytest.mark.parametrize("kind", ["agent", "team"])
+def test_an_attempt_that_sent_only_its_usage_is_not_announced(kind, mode):
+    runner, _ = build(kind, "retry", [usage(3), DOWN], [text(ANSWER)])
+    events, output = run(runner, mode)
+    assert output.content == ANSWER
+    assert discards(events) == []
+
+
+@each_mode
+def test_the_reasoning_of_earlier_steps_remains(mode):
+    @tool
+    def think(thought: str) -> str:
+        """Think."""
+        return "ok"
+
+    model = Scripted(
+        [call("think", '{"title": "T", "thought": "my plan"}')], [text(BROKEN), DOWN], [text(ANSWER)], retries=1
+    )
+    events, output = run(Agent(model=model, tools=[think]), mode)
+    [event] = discards(events)
+    assert "my plan" in event.remaining_reasoning_content
+    assert output.reasoning_content == event.remaining_reasoning_content
+
+
+@pytest.mark.parametrize(
+    "module, name",
+    [(m, m) for m in ("anthropic", "deepseek", "gemini", "groq", "moonshot", "ollama", "openai", "vertexai")]
+    + [("azure_ai_foundry", "ai_foundry")],
+)
+@each_mode
+def test_a_reasoning_models_broken_attempt_is_no_part_of_the_reasoning(module, name, mode):
+    reasoning = importlib.import_module(f"agno.reasoning.{module}")
+
+    def reason(delta):
+        model = Scripted([delta("BROKEN "), DOWN], [delta("good")], retries=1)
+        messages = [Message(role="user", content="q")]
+        if mode == "sync":
+            return list(getattr(reasoning, f"get_{name}_reasoning_stream")(Agent(model=model), messages))
+
+        async def collect():
+            return [i async for i in getattr(reasoning, f"aget_{name}_reasoning_stream")(Agent(model=model), messages)]
+
+        return asyncio.run(collect())
+
+    assert reason(lambda t: ModelResponse(reasoning_content=t))[-1][1].reasoning_content == "good"
+    if name in ("ai_foundry", "groq", "ollama", "openai"):  # their models can reason in the answer's text
+        assert reason(text)[-1][1].reasoning_content == "good"
+
+
 # ---------------------------------------------------------------------------
 # A member of a team
 # ---------------------------------------------------------------------------
@@ -413,6 +513,29 @@ def test_members_that_answer_at_the_same_time_are_told_apart(mode):
     leader = Scripted([delegate("one", "c1"), delegate("two", "c2")], [text("Done.")])
     _, output = run(Team(members=members, model=leader), mode)
     assert {m.tool_call_id: m.content for m in leader.seen[1] if m.role == "tool"} == {"c1": "One.", "c2": "Two."}
+
+
+@each_mode
+@pytest.mark.parametrize("member_events", [True, False])
+def test_a_leader_reads_no_broken_text_from_a_team_whose_members_answer_at_the_same_time(mode, member_events):
+    one = Agent(id="one", name="One", model=Scripted([text("BRO"), text("KEN"), DOWN], [text("One.")], retries=1))
+    two = Agent(id="two", name="Two", model=Scripted([text(c) for c in "Two......"]))
+    sub = Team(
+        id="sub",
+        name="Sub",
+        members=[one, two],
+        mode=TeamMode.route,
+        stream_member_events=member_events,
+        model=Scripted([delegate("one", "c1"), delegate("two", "c2")]),
+    )
+    leader = Scripted([delegate("sub")], [text("Done.")])
+    events, output = run(Team(members=[sub], model=leader), mode)
+    [read] = [m.content for m in leader.seen[1] if m.role == "tool"]
+    assert output.content == "Done."
+    assert "One." in "".join(c for c in read if c in "One.") and not set("BRK") & set(read)
+    assert not set("BRK") & set(output.member_responses[0].content)
+    for event in discards(events):
+        assert event.discarded_content == "BROKEN"
 
 
 @each_mode
@@ -499,13 +622,28 @@ def test_the_event_survives_its_json_form(event, parse):
     assert event.event in {RunEvent.model_attempt_discarded.value, TeamRunEvent.model_attempt_discarded.value}
 
 
-def test_streamed_text_drops_one_runs_end_only():
+def test_streamed_text_replaces_one_runs_text_only():
     streamed = StreamedText()
     for run_id, piece in (("a", "one "), ("b", "two "), ("a", "three "), ("b", "four")):
         streamed.add(piece, run_id)
-    assert streamed.drop("a", len("ne three "))
+    assert streamed.replace("a", "o")
     assert streamed.text == "otwo four"
-    assert not streamed.drop("c", 3)
+    assert streamed.replace("b", "two fo")
+    assert streamed.text == "otwo fo"
+    assert not streamed.replace("c", "")
+    assert not streamed.replace("a", "o")
+
+
+def test_streamed_text_replaces_only_what_a_run_added_since_it_was_cleared():
+    streamed = StreamedText()
+    streamed.add("first ", "a")
+    streamed.clear()
+    streamed.add("second", "a")
+    assert streamed.copy().replace("a", "first sec") and streamed.text == "second"
+    streamed.replace("a", "first sec")
+    assert streamed.text == "sec"
+    streamed.replace("a", "fir")
+    assert streamed.text == ""
 
 
 @each_mode

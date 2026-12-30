@@ -152,6 +152,9 @@ def get_openai_reasoning_stream(
                     elif hasattr(event, "content") and event.content:
                         reasoning_content += event.content
                         yield (event.content, None)
+                elif event.event == RunEvent.model_attempt_discarded:
+                    # The request broke and is made again: what it had streamed is no part of the reasoning
+                    reasoning_content = event.remaining_reasoning_content or event.remaining_content
                 elif event.event == RunEvent.run_completed:
                     # Check for reasoning_content at completion (OpenAIResponses with reasoning_summary)
                     if hasattr(event, "reasoning_content") and event.reasoning_content:
@@ -208,6 +211,9 @@ async def aget_openai_reasoning_stream(
                     elif hasattr(event, "content") and event.content:
                         reasoning_content += event.content
                         yield (event.content, None)
+                elif event.event == RunEvent.model_attempt_discarded:
+                    # The request broke and is made again: what it had streamed is no part of the reasoning
+                    reasoning_content = event.remaining_reasoning_content or event.remaining_content
                 elif event.event == RunEvent.run_completed:
                     # Check for reasoning_content at completion (OpenAIResponses with reasoning_summary)
                     if hasattr(event, "reasoning_content") and event.reasoning_content:

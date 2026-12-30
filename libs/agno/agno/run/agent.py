@@ -432,7 +432,7 @@ class ModelAttemptDiscardedEvent(BaseAgentRunEvent):
     made again, by the same model or by a fallback model.
 
     Sent only when something had been streamed, just before the new attempt. The answer of the run (since it
-    started, or was last continued) is `remaining_content` now, and its reasoning `remaining_reasoning_content`;
+    started, or was last continued) is `remaining_content` now, and the run's reasoning `remaining_reasoning_content`;
     `discarded_content` is the text dropped. A tool call of the run whose ToolCallArgsDelta events came, and no
     ToolCallStarted event, is dropped too: it never ran. The usage of the broken attempt stays in the metrics.
     """
