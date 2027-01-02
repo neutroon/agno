@@ -1,3 +1,6 @@
+import socket
+import struct
+
 import pytest
 
 from agno.media import Audio, File, Image, Video
@@ -161,6 +164,59 @@ def test_count_file_tokens_url_without_size():
     file = File(url="https://example.com/nonexistent.txt", format="txt")
     result = count_file_tokens(file)
     assert result == 0
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Records every attempt to look up or reach a host, and refuses it."""
+    attempts = []
+
+    def refuse(*args, **kwargs):
+        attempts.append(args)
+        raise OSError("no network in this test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    return attempts
+
+
+def _png(width: int, height: int) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height) + bytes(80)
+
+
+def test_linked_media_is_estimated_without_a_network_request(no_network):
+    count_text_tokens("the tokenizer is loaded before the network is looked at")
+    no_network.clear()
+    message = Message(
+        role="user",
+        content=[{"type": "image_url", "image_url": {"url": "https://example.com/in-content.jpg"}}],
+        images=[Image(url=f"https://example.com/{n}.png", mime_type="image/png") for n in range(3)],
+        files=[File(url="https://example.com/a.pdf"), File(url="https://example.com/b.txt", format="txt")],
+    )
+    # 4 images of the default size; a linked file's size is not known
+    assert count_tokens([message]) == 4 * 765
+    assert no_network == []
+
+
+def test_media_in_memory_or_on_disk_is_measured_even_with_a_url(no_network, tmp_path):
+    small = tmp_path / "small.png"
+    small.write_bytes(_png(400, 300))
+    text = tmp_path / "notes.txt"
+    text.write_text("x" * 400)
+    # one 512x512 tile: 85 + 170
+    assert count_image_tokens(Image(content=_png(400, 300), mime_type="image/png")) == 255
+    assert count_image_tokens(Image(filepath=small, mime_type="image/png")) == 255
+    assert count_file_tokens(File(filepath=str(text))) == 100
+    linked = Image(url="https://example.com/a.png", mime_type="image/png")
+    linked.content = _png(400, 300)
+    assert count_image_tokens(linked) == 255
+    linked_file = File(url="https://example.com/a.txt", format="txt")
+    linked_file.content = b"x" * 400
+    assert count_file_tokens(linked_file) == 100
+    assert no_network == []
 
 
 def test_count_tokens_simple_message():

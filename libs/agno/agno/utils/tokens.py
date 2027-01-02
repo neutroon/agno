@@ -292,12 +292,8 @@ def _get_image_dimensions(image: Image) -> Tuple[int, int]:
         elif image.filepath:
             with open(image.filepath, "rb") as f:
                 data = f.read(100)  # Only need header bytes for dimension parsing
-        elif image.url:
-            import httpx
-
-            response = httpx.get(image.url, timeout=5)
-            data = response.content
         else:
+            # An image known only by its URL is not fetched: an estimate makes no network request
             return DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT
 
         return _parse_image_dimensions_from_bytes(data, img_format)
@@ -318,19 +314,8 @@ def count_file_tokens(file: File) -> int:
                 size = path.stat().st_size
         except Exception:
             pass
-    elif file.url:
-        # Use HEAD request to get Content-Length without downloading
-        try:
-            import urllib.request
 
-            req = urllib.request.Request(file.url, method="HEAD")
-            with urllib.request.urlopen(req, timeout=5) as response:
-                content_length = response.headers.get("Content-Length")
-                if content_length:
-                    size = int(content_length)
-        except Exception:
-            pass
-
+    # A file known only by its URL is not requested: an estimate makes no network request
     if size == 0:
         return 0
 
